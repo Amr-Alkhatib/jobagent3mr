@@ -77,14 +77,26 @@ def test_ask_is_locked_down(fake_claude, monkeypatch):
     assert "--no-session-persistence" in a and call["stdin"] == "BIG CV TEXT"
     assert "BIG CV TEXT" not in " ".join(a)  # content goes via stdin, not the command line
 
-    claude_code.ask("do it", "x", {"type": "object"}, canva=True)
+    with pytest.raises(TypeError):     # no way to ask for Canva tools here: only the two CV runs get them
+        claude_code.ask("do it", "x", {"type": "object"}, canva=True)
+
+
+def test_canva_tool_lists_are_short_and_safe():
+    for tools in (claude_code.CANVA_COPY_TOOLS, claude_code.CANVA_EDIT_TOOLS):
+        allowed = claude_code.canva_allowed_tools(tools).split(",")
+        assert "mcp__canva" not in allowed and all(t.startswith("mcp__canva__") for t in allowed)
+        for risky in ("upload-asset-from-url", "import-design-from-url", "comment-on-design", "publish-brand-template",
+                      "move-item-to-folder", "create-design"):
+            assert f"mcp__canva__{risky}" not in allowed
+    assert not hasattr(claude_code, "CANVA_TOOLS")      # the old copy+edit list in one run is gone
+
+
+def test_connection_check_is_locked_down_too(fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_RESULT", json.dumps({"type": "result", "is_error": False, "result": "OK"}))
+    assert claude_code.check_connection()[0]
     a = fake_claude()[-1]["args"]
-    allowed = a[a.index("--allowedTools") + 1].split(",")
-    assert "mcp__canva__copy-design" in allowed and "mcp__canva__export-design" in allowed
-    assert "mcp__canva" not in allowed and "--disallowedTools" not in a     # never the whole server
-    for risky in ("upload-asset-from-url", "import-design-from-url", "comment-on-design", "publish-brand-template",
-                  "move-item-to-folder", "create-design"):
-        assert f"mcp__canva__{risky}" not in allowed
+    assert a[a.index("--tools") + 1] == "" and a[a.index("--permission-mode") + 1] == "dontAsk"
+    assert a[a.index("--disallowedTools") + 1] == "mcp__*" and "--allowedTools" not in a
 
 
 def test_ask_error(fake_claude, monkeypatch):

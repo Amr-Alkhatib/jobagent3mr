@@ -2,10 +2,13 @@
 
 A personal assistant that finds working-student and tutoring jobs around Heilbronn, in Mannheim, Stuttgart and Karlsruhe, or remote,
 scores them against your CV with fixed rules, drafts tailored applications with Claude, and helps
-you apply. **You stay in control:** nothing is sent until you press **Apply for me** or **Send email**
-on that one job, and those two buttons exist only when `applying.auto_submit: true` is set in
-`config.yaml` (it is off in `config.example.yaml`). Otherwise it saves drafts and fills forms, and you
-review, edit and click send.
+you apply. **You choose what it may send** with `applying.mode` in `config.yaml`:
+
+- `assist` (the default): it saves email drafts and fills forms; you review, edit and click send.
+- `apply_for_me`: on the one job you press it on, **Apply for me** submits the company's form and
+  **Send email** sends the email application. It stops and asks you whenever it can't do a step
+  safely, and keeps a record of everything it sent.
+- `autopilot`: not built yet; it works like `apply_for_me` for now.
 
 ## How it works
 
@@ -21,7 +24,7 @@ every morning ─▶ collect ─▶ dedupe ─▶ rule filters ─▶ rule score
 |---|---|
 | Arbeitsagentur | Public jobsuche endpoint documented by [bundesAPI](https://github.com/bundesAPI/jobsuche-api). Few searches, 1 s between calls (`delay_seconds`), full ads only for relevant titles (at most 60 per run, `max_detail_requests`). |
 | Arbeitnow | Free API, no key. |
-| Adzuna, Jooble | Free API keys (put them in `.env`). |
+| Adzuna, Jooble | Free API keys, kept in the credential store (`jobagent login adzuna` / `jooble`). |
 | Greenhouse, Lever, Personio | Public career-page feeds of companies you list in `config.yaml`. |
 | SmartRecruiters | Public postings API. SAP (its job site jobs.sap.com runs on SmartRecruiters) and Bosch (many working-student jobs around Stuttgart and in Abstatt) are set up; add more companies in `config.yaml`. |
 | Pinpoint career sites | The public `postings.json` of sites like careers.osapiens.com. Add more under `sources: pinpoint: sites`. |
@@ -58,17 +61,19 @@ profile; anything missing becomes `[TODO: ...]` for you to fill in.
   - logs in with the account it has saved for that site, or asks whether to use an existing account
     (you type it once) or **create a new one** (you confirm with `y`; a strong password is generated
     and saved before anything is sent);
-  - reads the verification code or link from your TUM mailbox and enters it;
+  - reads the verification code or link from your mailbox (IMAP, portal's own sender only) and enters it;
   - fills every field it can match from `profile.yaml` (German and English labels), uploads your CV
     and letter, and never overwrites what is already there;
+  - tells you what is left on the page: a CAPTCHA that is showing, and required fields that are still
+    empty (by their labels);
   - stops. You tick consent boxes, solve CAPTCHAs, click Next (then press Enter to fill the next page) and **click submit yourself**.
 - Job only known from LinkedIn / Indeed / StepStone / XING → **Find on company site and fill**: the
   agent's browser opens a web search for the same job; you click the company's own ad and its Apply
   button, press Enter in the terminal window, and it fills the form there. **Open ad** opens the
   board's page in your normal browser instead. No automation on those sites, ever.
-- With `applying.auto_submit: true`, two more buttons (each asks "are you sure?" first):
-  **Apply for me** fills the company's form *and sends it*, and **Send email** sends the email
-  application from your TUM mailbox. See "Apply for me" below.
+- With `applying.mode: apply_for_me`, two more buttons come first (each asks "are you sure?"):
+  **Apply for me** fills the company's form *and submits it*, and **Send email** sends the email
+  application from your mailbox. See "Apply modes" below.
 
 **Site know-how:** the form filler knows where Personio, Greenhouse, Lever, SmartRecruiters, Workday,
 Recruitee, Teamtailor, Workable and Ashby keep their form, CV upload, Next and Send buttons, and how
@@ -81,7 +86,7 @@ Applying checks once more right before the form opens. Personio and other sites 
 signal, so their jobs are never dropped by this check.
 
 **Screenshots:** every filled page is saved as a PNG in `data/applications/<job>/screens/`, plus one
-right before sending and one after, so you can see exactly what was sent.
+right before submitting and one after, so you can see exactly what was sent.
 
 **Documents:**
 - `jobagent letter <id>`: the motivation letter as a PDF in your template (sender block, company
@@ -94,17 +99,22 @@ right before sending and one after, so you can see exactly what was sent.
 ## Security model
 
 - **Nothing secret is in the code or the folder.** Passwords, API keys and portal accounts are
-  in Windows Credential Manager under your Windows user (`jobagent secrets list` shows what is
-  stored, never the values). Someone who clones the repo gets the code and nothing else.
+  in your OS credential store (Windows Credential Manager, macOS Keychain, Linux Secret Service)
+  under your user (`jobagent secrets list` shows what is stored, never the values). A key or password
+  written into `.env` is ignored, and `jobagent doctor` tells you to move it. Someone who clones the
+  repo gets the code and nothing else.
 - **No remote access.** The tool acts on the computer it runs on and nowhere else. The only network
   port it opens is the clickable digest page, and only while you run `jobagent run`, `digest` or
   `serve` in a terminal: it listens on 127.0.0.1 (this computer only), needs a random key that is
   new each time, refuses requests from any other website or host name, and accepts only a fixed
-  list of actions with a job id, never a command line. Ctrl+C or closing the terminal turns it off.
+  list of actions with a job id, never a command line. The page runs no inline script: its
+  JavaScript is one file from the same server, and its Content-Security-Policy allows nothing else.
+  Ctrl+C or closing the terminal turns it off.
 - **Files:** uploads are allowed only from this folder's `cv/` and `data/`. Your profile, CV,
   config, database, browser profile and drafts are git-ignored.
-- **Claude runs locked down:** every Claude Code call runs with no file or command tools, denies
-  anything not explicitly allowed, and may use only Canva's tools, and only for CV work.
+- **Claude runs locked down:** every Claude Code call, the `doctor` check included, runs with no file
+  or command tools and denies anything not explicitly allowed. Only the two CV-in-Canva runs get any
+  tools, each its own short list of Canva tools.
 - **Your original CV design stays out of reach.** Canva's tools can't be limited to one design, so
   the CV work is split in two Claude runs. The first finds your design and copies it; it never sees
   a job ad. The second edits and exports the copy; it reads the ad, but it is only told the copy's
@@ -114,18 +124,27 @@ right before sending and one after, so you can see exactly what was sent.
   share, publish, upload or move a design.
 - **The agent's browser is separate** from your normal Chrome/Edge profile (`data/browser-profile`),
   so it never sees your other logins.
-- **Hard limits in code:** **Open and fill form** refuses to click any button that submits or sends
-  and never ticks a box. **Apply for me** sends only the job you pressed it on, only with
-  `applying.auto_submit: true`, ticks only *required* privacy/terms boxes (never newsletters, talent
-  pools or "other positions"), never ticks or solves a CAPTCHA (it waits for you), never clicks
-  anything about paying or ordering, never fills or sends on LinkedIn, Indeed, StepStone or XING, and
-  refuses a letter that still has a `[TODO]`. Both only open verification links on the portal's own
-  domain and ask before creating any account.
+- **It sends only in the mode you chose, and records everything it sent.**
+  - `assist` (the default): **Open and fill form** refuses to click any button that applies, submits,
+    sends or pays, and never ticks a box; email applications become drafts. The page has no Apply
+    for me or Send email button, and the local server and `jobagent apply --submit / --send` refuse
+    them in this mode, even when a request asks for them directly.
+  - `apply_for_me`: **Apply for me** and **Send email** act only on the one job you pressed them on,
+    after an "are you sure?". They never apply twice to the same job (or the same company and title
+    within 6 months) unless you pass `--again`, and keep a record of every field typed, file
+    uploaded, letter, consent text ticked, screenshot before and after the submit, and for email the
+    message as sent (`jobagent show <id>`, and the job's card).
+  - In every mode: it never pays, never ticks or solves a CAPTCHA (it waits for you), never ticks an
+    optional box (newsletter, talent pool, other positions, longer data retention), never fills or
+    sends on LinkedIn, Indeed, StepStone or XING, never sends a letter that still has a `[TODO]`,
+    and only opens verification links on the portal's own domain.
 - **Verification mail:** a code or link is only read from mail sent from the portal's own
   registered domain (`.co.uk` and the like are handled with the Public Suffix List), or from the
   domain its platform mails from (Workday: `myworkday.com`). When your mail server's DKIM/SPF/DMARC
-  check on the mail failed, the mail is ignored and you type the code yourself.
-- Remove everything: `jobagent secrets forget NAME` / `portal:<domain>`, and delete `data/`.
+  check on the mail failed, the mail is ignored and you type the code yourself. Codes are read over
+  IMAP only: there is no webmail fallback, because a webmail page shows names, not checked senders.
+- Remove everything: `jobagent secrets forget NAME` / `portal:<domain>`, and delete `data/`. If you
+  used the old mail.tum.de fallback, `jobagent secrets forget TUM_PASSWORD` removes its password.
 
 ## Install (Windows, once)
 
@@ -147,8 +166,9 @@ powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 (If activation is blocked: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.)
 
 **3. Settings:**
-- `.env`: set `IMAP_USER` and `TUM_ID` to your TUM ID (e.g. `ab12cde`). If you have never used
-  your TUM mailbox in a mail program, switch on "TUM-Mailbox (Exchange)" in TUMonline first.
+- `.env`: set `IMAP_USER` to your TUM ID (e.g. `ab12cde`). If you have never used your TUM mailbox
+  in a mail program, switch on "TUM-Mailbox (Exchange)" in TUMonline first. Only settings go into
+  `.env`; passwords and keys go into the credential store with `jobagent login`.
 - `profile.yaml`: fill every `TODO` (semester, graduation, start date, address, work permit, salary).
 - `config.yaml`: `use_canva: true` is the default; put your Canva CV link in `canva_cv_design`
   (or leave it empty and Claude searches your designs for "CV").
@@ -202,7 +222,7 @@ itself with a green **Letter ready** badge, no refresh needed. Tick "with letter
 ones. Want the best few written automatically? Set `scoring.auto_letters` in config.yaml to a number
 (e.g. 5). Every job has buttons: Approve, Edit letter, Letter PDF,
 Save email draft or Open and fill form, Tailor CV, Mark applied, Skip, Mark as
-interview/offer/rejected, and with `applying.auto_submit: true` also **Apply for me** or **Send
+interview/offer/rejected, and with `applying.mode: apply_for_me` also **Apply for me** or **Send
 email**. Keep the terminal open while you use them. Buttons that ask you questions (filling a form,
 applying, tailoring the CV, a new search) open their own terminal window.
 
@@ -214,13 +234,13 @@ jobagent run                  # collect, filter, score, open the digest; letters
 jobagent draft --id 1a2b3c4d  # write the letter for one job (any score)
 jobagent serve                # open the digest with buttons again (Ctrl+C to close)
 jobagent list                 # best jobs with their short ids
-jobagent show 3f2a9c1b        # details, score breakdown, history
+jobagent show 3f2a9c1b        # details, score breakdown, history, what the agent sent
 jobagent edit 3f2a9c1b        # edit the cover letter (your version is used)
 jobagent approve 3f2a9c1b     # nothing can be applied without this
 jobagent apply 3f2a9c1b       # email draft, or open the page
 jobagent apply 3f2a9c1b --assist    # browser: log in / sign up, fill the form, you submit
-jobagent apply 3f2a9c1b --submit    # Apply for me: fill the form and send it (auto_submit on)
-jobagent apply 3f2a9c1b --send      # Send email: send the email application (auto_submit on)
+jobagent apply 3f2a9c1b --submit    # Apply for me: fill the form and submit it (apply_for_me mode)
+jobagent apply 3f2a9c1b --send      # Send email: send the email application (apply_for_me mode)
 jobagent letter 3f2a9c1b      # letter PDF in your template
 jobagent cv tailor 3f2a9c1b   # CV tailored to this job (Canva copy + PDF)
 jobagent cv polish            # polish your CV (Canva copy + PDF, or a review when use_canva is false)
@@ -234,38 +254,53 @@ jobagent status               # pipeline counts
 
 Run it every morning automatically: `powershell -ExecutionPolicy Bypass -File scripts\schedule-daily.ps1`.
 
-## Apply for me
+## Apply modes
 
-Turn it on in `config.yaml`:
+Choose in `config.yaml` (a config with the older `auto_submit: true` still works and means
+`apply_for_me`; `false` means `assist`):
 
 ```yaml
 applying:
-  auto_submit: true              # shows "Apply for me" and "Send email"
-  accept_required_consent: true  # tick required privacy/terms boxes when sending
+  mode: assist                   # assist | apply_for_me | autopilot (not built yet: works as apply_for_me)
+  accept_required_consent: true  # apply_for_me: tick required privacy/terms boxes
 ```
+
+**Assist** fills forms and saves email drafts. You tick the boxes and click submit or send.
 
 **Apply for me** (`jobagent apply <id> --submit`) opens the agent's browser window and goes page by
 page:
 
-1. Checks the posting is still open (where the site says so clearly). Closed: nothing happens.
+1. Refuses a job you already applied to (or the same company and title within 6 months) unless you
+   pass `--again`, and checks the posting is still open (where the site says so clearly).
 2. Writes the letter first if the job has none, and refuses if the letter still has a `[TODO]`.
-3. Logs in or signs up as with **Open and fill form**, fills every field it knows, and uploads your
-   CV and letter.
-4. Ticks required privacy/terms/"my answers are true" boxes and prints each one (also in
-   `data/applications/<job>/application_log.txt`). Optional boxes stay empty.
-5. A required field it can't fill: it shows which and waits. Fill it in the window and press Enter.
-6. **A CAPTCHA: the window comes to the front, the terminal beeps, and it waits.** You tick or solve it
-   yourself, press Enter, and it goes on. The agent never clicks, solves or skips a CAPTCHA. The small
-   reCAPTCHA badge in the corner needs nothing and is ignored.
-7. Clicks Next until the last page, takes a screenshot, clicks Send, and reads the result: a
+3. Opens the form with the ad's own Apply button, logs in with your saved account, or creates the
+   portal account without asking (the generated password goes into your credential store first)
+   and reads the verification code from the portal's own sender. If you already have an account on
+   a portal, sign in once with **Open and fill form** so it is saved.
+4. Fills every field it knows, uploads your CV and letter, and ticks required privacy/terms boxes.
+   Optional boxes stay empty. A "my answers are true and complete" box is ticked only when every
+   required answer on that page came from your profile, CV, letter or you; if it guessed anything
+   there, it stops and asks.
+5. **It stops and asks** (the window comes to the front and the terminal beeps; fix it in the window
+   and press Enter, or `s` to skip the job) at: a CAPTCHA (you solve it, it goes on; the small
+   reCAPTCHA badge in the corner needs nothing), a required field it can't fill, a file the form
+   wants that you don't have, anything about payment, a page it doesn't understand, an error after
+   submitting, and a page in a language it has no button and consent words for (today anything but
+   German and English).
+6. Clicks Next until the last page, takes a screenshot, clicks Submit, and reads the result: a
    confirmation page marks the job **applied** and starts the follow-up timer. Without a clear
-   confirmation the window stays open and the job is marked **opened**; check the window and run
-   `jobagent mark <id> applied` if it went through.
+   confirmation the job is marked **not confirmed** (the follow-up timer starts too); check the
+   screenshots and run `jobagent mark <id> applied` if it went through.
+
+Everything it did is kept in `data/applications/<job>/records/`: the time, mode and pages, every
+field label with the value typed, the files uploaded, the letter, every consent text it ticked, and
+the screenshots before and after the submit. `jobagent show <id>` prints it, and the job's card shows
+it under "Sent by the agent".
 
 **Send email** (`jobagent apply <id> --send`) sends the same email that **Save email draft** would
 save, with your CV and letter attached, through TUM's mail server (`postout.lrz.de`, port 587, your
 TUM ID and password from the credential store, nothing new to enter), puts a copy in your Sent
-folder, and marks the job applied. Other mailboxes: set `SMTP_HOST`, `SMTP_PORT` and
+folder, keeps the message as sent (`.eml`) in the job's record, and marks the job applied. Other mailboxes: set `SMTP_HOST`, `SMTP_PORT` and
 `IMAP_SENT_FOLDER` in `.env`.
 
 The site rules and the closed-posting signs follow the notes of
@@ -278,6 +313,9 @@ and each CV request counts toward your plan's usage limits. `llm.backend: api` u
 API key instead (billed per token). `jobagent run --no-drafts` skips Claude entirely.
 
 ## Tests
+
+GitHub Actions runs the suite on Windows, macOS and Linux for every push and pull request
+(`.github/workflows/tests.yml`).
 
 ```powershell
 .\.venv\Scripts\python -m pytest

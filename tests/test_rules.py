@@ -216,14 +216,17 @@ def test_keys_found_under_other_names_and_places(monkeypatch, tmp_path):
     config.load_dotenv(env)
     try:
         assert vault.find("ADZUNA_APP_ID") == ("ab12cd34", ".env")
-        assert vault.find("ADZUNA_APP_KEY") == ("0123456789abcdef", ".env (as ADZUNA_KEY)")
+        # a secret typed into .env is never used: it belongs in the credential store
+        assert vault.find("ADZUNA_APP_KEY") == ("", "") and "ADZUNA_KEY" in vault.IGNORED_IN_DOTENV
         assert config.DOTENV_IGNORED == [(3, "sk-ant-oat01-something")]
         assert vault.find("JOOBLE_API_KEY") == ("", "")
         vault.put("JOOBLE_KEY", "k")
-        assert vault.find("JOOBLE_API_KEY") == ("k", "Windows credential store (as JOOBLE_KEY)")
+        assert vault.find("JOOBLE_API_KEY") == ("k", "credential store (as JOOBLE_KEY)")
         vault.put("ADZUNA", "ffffffffffffffffffffffffffffffff")   # an old `jobagent login adzuna`
         monkeypatch.delenv("ADZUNA_KEY")
-        assert vault.find("ADZUNA_APP_KEY")[1] == "Windows credential store (as ADZUNA)"
+        assert vault.find("ADZUNA_APP_KEY")[1] == "credential store (as ADZUNA)"
+        monkeypatch.setenv("JOOBLE_API_KEY", "from-ci")     # a real environment variable still counts (CI)
+        assert vault.find("JOOBLE_API_KEY") == ("from-ci", "environment variable")
     finally:
         for n in ("ADZUNA_APP_ID", "ADZUNA_KEY"):
             monkeypatch.delenv(n, raising=False)

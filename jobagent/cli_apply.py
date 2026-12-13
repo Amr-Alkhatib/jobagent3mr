@@ -1,17 +1,46 @@
-"""`jobagent apply`: an email draft, the form filled for you, or (Apply for me) the whole application sent."""
+"""`jobagent apply`: an email draft, the form filled for you, or (Apply for me) the whole application sent.
+
+Submitting a form (--submit) and sending an email (--send) happen only in the apply_for_me mode
+(modes.py); in assist mode they are refused here, whoever asks. Each one is refused for a job you
+already applied to (the same job, or the same company and title within 6 months) unless you pass
+--again, and leaves a record of everything sent in the job's folder (records.py).
+"""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import apply as applying
+from . import modes, records
 from .cli_common import _job, _letter_files, _store
+from .db import now_iso
 from .digest import letter_path
-from .textutil import host_of, web_url
+from .textutil import host_of, normalize, web_url
+
+# Statuses that mean you already applied (or the agent submitted it without a clear confirmation)
+APPLIED = ("applied", "not_confirmed", "interview", "offer", "rejected", "withdrawn")
+AGAIN_DAYS = 183   # the same company and title counts as a duplicate for 6 months
 
 
-def auto_submit_on(s) -> bool:
-    return bool((s.section("applying", default={}) or {}).get("auto_submit", False))
+def already_applied(store, r) -> str:
+    """Why this job counts as already applied to, or ''. Pure apart from reading the database."""
+    if r["status"] in APPLIED or r.get("applied_at"):
+        when = f" on {r['applied_at'][:10]}" if r.get("applied_at") else ""
+        return f"You already applied to this job{when} (status: {r['status']})."
+    company, title = normalize(r.get("company") or ""), normalize(r.get("title") or "")
+    if not company or not title:
+        return ""
+    since = (datetime.now() - timedelta(days=AGAIN_DAYS)).isoformat()
+    for other in store.by_status(*APPLIED):
+        if other["key"] == r["key"]:
+            continue
+        if normalize(other.get("company") or "") != company or normalize(other.get("title") or "") != title:
+            continue
+        when = other.get("applied_at") or ""
+        if not when or when >= since:
+            return (f"You applied to {other['title']} at {other.get('company')}"
+                    f"{' on ' + when[:10] if when else ''} (job {other['key'][:8]}) within the last 6 months.")
+    return ""
 
 
 def _files(s, r, letter_pdf: Path | None) -> dict[str, Path]:
@@ -37,19 +66,33 @@ def _ensure_letter(s, store, r) -> dict:
     return store.get(r["key"])
 
 
-def _log(s, r, lines: list[str]) -> Path:
-    path = s.data_dir / "applications" / r["key"] / "application_log.txt"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(f"\n== {datetime.now().isoformat(timespec='seconds')}\n" + "\n".join(lines) + "\n")
-    return path
-
-
-def _mark_applied(s, store, r, note: str) -> None:
-    store.set_status(r["key"], "applied", note)
+def _mark_applied(s, store, r, note: str, status: str = "applied") -> None:
+    store.set_status(r["key"], status, note)
+    if status != "applied":
+        store.update(r["key"], applied_at=now_iso())   # when it was submitted, for the follow-up and duplicates
     days = int(s.section("apply", "follow_up_days", default=7))
     store.schedule_follow_up(r["key"], days)
-    print(f"Marked applied. Follow-up reminder in {days} days.")
+    print(f"Marked {status.replace('_', ' ')}. Follow-up reminder in {days} days.")
+
+
+def _rel(path: Path, base: Path) -> str:
+    try:
+        return path.relative_to(base).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _form_record(s, r, mode: str, result, letter: str) -> Path:
+    base = s.data_dir / "applications" / r["key"]
+    named = set(result.before) | set(result.after)
+    return records.save(s.data_dir, r["key"], {
+        "mode": mode, "kind": "form", "status": result.status, "detail": result.detail, "urls": result.urls,
+        "fields": result.fields, "on_submit": result.sent_fields, "files": result.files, "letter": letter,
+        "consents": result.ticked,
+        "screenshots": {"before_submit": [_rel(p, base) for p in result.before],
+                        "after_submit": [_rel(p, base) for p in result.after],
+                        "pages": [_rel(p, base) for p in result.shots if p not in named]},
+    })
 
 
 def _stop_if_closed(store, r) -> None:
@@ -66,10 +109,15 @@ def cmd_apply(s, args):
     store = _store(s)
     r = _job(store, args.id)
     sending = args.submit or args.send
-    if sending and not auto_submit_on(s):
-        raise SystemExit("Sending for you is off. Set `auto_submit: true` under `applying:` in config.yaml "
-                         "to use Apply for me / Send email.")
-    if r["status"] not in ("approved", "opened", "draft_saved"):
+    mode = modes.effective(s)
+    if sending and mode == modes.ASSIST:
+        raise SystemExit(modes.ASSIST_REFUSAL)
+    if sending and not getattr(args, "again", False):
+        why = already_applied(store, r)
+        if why:
+            raise SystemExit(f"{why} Nothing was sent. To apply again anyway: jobagent apply {r['key'][:8]} "
+                             f"{'--submit' if args.submit else '--send'} --again")
+    if r["status"] not in ("approved", "opened", "draft_saved") and not (sending and r["status"] in APPLIED):
         if (args.approve or sending) and r["status"] in ("scored", "drafted"):
             # Pressing an apply button on the page is your approval
             store.set_status(r["key"], "approved", "approved by you (apply button)")
@@ -98,10 +146,13 @@ def cmd_apply(s, args):
         msg = applying.build_email(s.profile, r, text, subject, attach)
         if args.send:
             host = applying.send_email(msg)
-            _log(s, r, [f"Email sent to {r['apply_email']} via {host}", f"Subject: {subject}",
-                        "Attachments: " + ", ".join(p.name for p in attach)])
-            print(f"Sent your application to {r['apply_email']} with {len(attach)} attachment(s).")
-            _mark_applied(s, store, r, f"email sent to {r['apply_email']} by the agent")
+            rec = records.save(s.data_dir, r["key"], {
+                "mode": mode, "kind": "email", "status": "sent", "detail": f"Sent via {host}; a copy is in Sent.",
+                "to": r["apply_email"], "subject": subject, "files": [p.name for p in attach], "letter": text,
+                "consents": [], "urls": [], "fields": []}, eml=msg.as_bytes())
+            print(f"Sent your application to {r['apply_email']} with {len(attach)} attachment(s).\n"
+                  f"Record with the message as sent: {rec.parent}")
+            _mark_applied(s, store, r, f"Send email: sent to {r['apply_email']} (record {rec.name})")
             return
         folder = applying.save_draft(msg)
         store.set_status(r["key"], "draft_saved", f"email draft to {r['apply_email']} in {folder}")
@@ -129,18 +180,19 @@ def cmd_apply(s, args):
             print("The agent's browser opens the company's application page.")
         shots = s.data_dir / "applications" / r["key"] / "screens"
         result = assist(target, s, files, wait_first=kind != "company",
-                        values_extra={"cover_letter_text": text}, shots=shots, submit=args.submit)
+                        values_extra={"cover_letter_text": text}, shots=shots, submit=args.submit, letter=text)
         if args.submit and result is not None:
-            lines = [f"Apply for me: {result.status}. {result.detail}", f"Page: {target}"]
-            lines += [f"Ticked (required): {t}" for t in result.ticked]
-            lines += [f"Screenshot: {p}" for p in result.shots]
-            log = _log(s, r, lines)
-            print(f"{result.detail}\nRecord with screenshots: {log}")
+            rec = _form_record(s, r, mode, result, text)
+            print(f"{result.detail}\nRecord of what was typed, uploaded and ticked: {rec}")
             if result.status == "submitted":
-                _mark_applied(s, store, r, "submitted by the agent; the page confirmed it")
+                _mark_applied(s, store, r, f"Apply for me: submitted, the page confirmed it (record {rec.name})")
                 return
-            store.set_status(r["key"], "opened", f"Apply for me: {result.status}")
-            print(f"If it did go through: jobagent mark {r['key'][:8]} applied")
+            if result.status == "unconfirmed":
+                _mark_applied(s, store, r, f"Apply for me: submitted, not confirmed (record {rec.name})",
+                              status="not_confirmed")
+                print(f"Check the screenshots in {shots}. If it went through: jobagent mark {r['key'][:8]} applied")
+                return
+            store.set_status(r["key"], "opened", f"Apply for me stopped: {result.detail} (record {rec.name})")
             return
         print(f"Screenshots of what was filled: {shots}")
     else:

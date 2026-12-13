@@ -19,7 +19,6 @@ KNOWN = {
     "ANTHROPIC_API_KEY": "Claude API key (skip if you use `ant auth login`)",
     "CLAUDE_CODE_OAUTH_TOKEN": "Paste the token that `claude setup-token` printed (input stays hidden)",
     "IMAP_PASSWORD": "Password / app password of the mailbox that gets job alerts and codes",
-    "TUM_PASSWORD": "TUM password (only for reading codes on mail.tum.de if IMAP is not possible)",
     "ADZUNA_APP_ID": "Adzuna app ID (from developer.adzuna.com > Dashboard > API Access Details)",
     "ADZUNA_APP_KEY": "Adzuna app key (same page as the app ID)",
     "JOOBLE_API_KEY": "Jooble API key (sent to you by email after jooble.org/api/about)",
@@ -39,6 +38,20 @@ ALIASES = {
 }
 
 
+# Real secrets. These are read only from the credential store (or a real environment variable, for
+# tests and CI), never from .env: a key typed into .env would sit in a plain file on disk.
+SECRETS = {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "IMAP_PASSWORD", "ADZUNA_APP_KEY", "JOOBLE_API_KEY",
+           "TUM_PASSWORD"}
+# Secrets found in .env and ignored, so `jobagent doctor` can tell you to move them
+IGNORED_IN_DOTENV: set[str] = set()
+# Stored by older versions and no longer used; `jobagent secrets list` shows them so you can remove them
+LEGACY = {"TUM_PASSWORD": "TUM password for the old mail.tum.de fallback (no longer used: forget it)"}
+
+
+def is_secret(name: str) -> bool:
+    return name in SECRETS or name.startswith("portal:") or any(name in ALIASES.get(s, []) for s in SECRETS)
+
+
 def _stored(name: str) -> str:
     try:
         return _kr().get_password(SERVICE, name) or ""
@@ -50,24 +63,29 @@ def find(name: str) -> tuple[str, str]:
     """(value, where it was found) for a secret or setting; ("", "") if nowhere."""
     from .config import DOTENV_KEYS
 
+    secret_name = is_secret(name)
     for candidate in [name, *ALIASES.get(name, [])]:
         value = os.environ.get(candidate, "").strip()
+        if value and secret_name and candidate in DOTENV_KEYS:
+            IGNORED_IN_DOTENV.add(candidate)   # a secret in a plain file: not used
+            value = ""
         if value:
             label = ".env" if candidate in DOTENV_KEYS else "environment variable"
             return value, label + (f" (as {candidate})" if candidate != name else "")
         value = _stored(candidate).strip()
         if value:
-            return value, "Windows credential store" + (f" (as {candidate})" if candidate != name else "")
+            return value, "credential store" + (f" (as {candidate})" if candidate != name else "")
     # `jobagent login adzuna` used to store one value as ADZUNA: an 8-character id or a longer key
     if name in ("ADZUNA_APP_ID", "ADZUNA_APP_KEY"):
         value = _stored("ADZUNA").strip()
         if value and (len(value) <= 12) == (name == "ADZUNA_APP_ID"):
-            return value, "Windows credential store (as ADZUNA)"
+            return value, "credential store (as ADZUNA)"
     return "", ""
 
 
 def get(name: str) -> str:
-    """Environment and .env first (handy for CI/tests), then the OS credential store."""
+    """Settings: environment and .env, then the credential store. Secrets: environment variables
+    (for CI and tests) and the OS credential store only, never .env."""
     return find(name)[0]
 
 

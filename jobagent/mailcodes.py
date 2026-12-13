@@ -1,8 +1,9 @@
 """Find the sign-up verification code or link a career portal emails you.
 
-Preferred: read-only IMAP on your TUM mailbox (TUM Exchange via LRZ: host xmail.mwn.de,
-user = your TUM ID). Fallback: the webmail at mail.tum.de in the agent's own browser
-profile. Last resort: you type the code into the terminal.
+Read-only IMAP on your mailbox, and only mail from the portal's own sender counts (its registered
+domain, or the domain its platform mails from, and not failing your mail server's DKIM/SPF/DMARC
+check). Otherwise you type the code yourself. There is no webmail fallback: a webmail page shows
+names, not checked sender addresses.
 """
 from __future__ import annotations
 
@@ -17,7 +18,6 @@ from email.utils import parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
 
 from . import mailbox
-from .config import secret
 from .textutil import host_of, on_domain, registrable_domain, web_url
 
 log = logging.getLogger("jobagent.mailcodes")
@@ -220,66 +220,9 @@ def from_imap(portal_domain: str, since: datetime, timeout: int = 180, poll: int
     return None
 
 
-def from_webmail(context, portal_domain: str, timeout: int = 180) -> dict | None:
-    """Open mail.tum.de in the agent's browser and read the newest messages' text.
-
-    You sign in there once yourself (the session is kept in the agent's own
-    browser profile). If TUM_ID and TUM_PASSWORD are stored, the login form is filled.
-    """
-    page = context.new_page()
-    try:
-        page.goto("https://mail.tum.de/", wait_until="domcontentloaded")
-        pw_field = page.locator("input[type=password]:visible").first
-        if pw_field.count() and not is_tum_login_page(page.url):
-            print(f"The TUM mail page redirected to {host_of(page.url) or page.url}, which is not a TUM address. "
-                  "Not typing your TUM password there; sign in yourself if it is right.")
-        elif pw_field.count() and secret("TUM_PASSWORD") and secret("TUM_ID"):
-            user_field = page.locator("input[type=text]:visible, input[type=email]:visible").first
-            if user_field.count():
-                user_field.fill(secret("TUM_ID"))
-            pw_field.fill(secret("TUM_PASSWORD"))
-            pw_field.press("Enter")
-        elif pw_field.count():
-            print("Sign in to mail.tum.de in the browser window; the agent waits.")
-        name = base_domain(_portal_host(portal_domain)).split(".")[0]
-        if not name:
-            return None
-        want = re.compile(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])")
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            page.wait_for_timeout(5000)
-            items = page.locator("[role=option], [role=listitem]").all()[:15]
-            for item in items:
-                txt = item.inner_text(timeout=2000)
-                if want.search(txt.lower()):  # the portal's name must appear (sender or subject)
-                    item.click()
-                    page.wait_for_timeout(2500)
-                    body = page.locator("[role=main], [aria-label*=Nachricht], [aria-label*=Message]").first
-                    text = body.inner_text(timeout=5000) if body.count() else page.inner_text("body")
-                    html = body.inner_html(timeout=5000) if body.count() else ""
-                    found = extract(text, html, portal_domain)
-                    if found["code"] or found["link"]:
-                        return found
-        return None
-    except Exception as exc:  # webmail layout changes must not crash the run
-        log.warning("Webmail check failed: %s", exc)
-        return None
-    finally:
-        page.close()
-
-
-TUM_DOMAINS = ("tum.de", "lrz.de", "mwn.de")
-
-
-def is_tum_login_page(url: str) -> bool:
-    """Only an https page on a TUM / LRZ address gets your TUM password."""
-    return url.startswith("https://") and any(on_domain(host_of(url), d) for d in TUM_DOMAINS)
-
-
 def wait_for_verification(context, portal_domain: str, since: datetime, timeout: int = 180) -> dict:
+    """`context` (the agent's browser) is not used to read mail: only IMAP, with the sender check."""
     found = from_imap(portal_domain, since, timeout)
-    if not found and context is not None:
-        found = from_webmail(context, portal_domain, timeout)
     if not found:
         typed = input("No code found automatically. Type the code from the email (or Enter to skip): ").strip()
         found = {"code": typed or None, "link": None}
