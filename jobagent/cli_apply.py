@@ -3,7 +3,10 @@
 Submitting a form (--submit) and sending an email (--send) happen only in the apply_for_me mode
 (modes.py); in assist mode they are refused here, whoever asks. Each one is refused for a job you
 already applied to (the same job, or the same company and title within 6 months) unless you pass
---again, and leaves a record of everything sent in the job's folder (records.py).
+--again, clears the letter's [TODO] gaps first (gaps.py: from your data, by asking you once, or by a
+rewrite without the fact), and leaves a record of everything sent in the job's folder (records.py).
+Saving an email draft or filling a form never changes the letter: with a gap in it, they stop and
+show you the sentence.
 """
 from __future__ import annotations
 
@@ -82,13 +85,25 @@ def _rel(path: Path, base: Path) -> str:
         return str(path)
 
 
-def _form_record(s, r, mode: str, result, letter: str) -> Path:
+def _stop_at_gaps(s, r) -> None:
+    """Drafts and filled forms use your letter as it is: a gap stops them and shows the sentence."""
+    from .gaps import gap_sentences
+    path = letter_path(s.data_dir, r["key"])
+    text = path.read_text(encoding="utf-8") if path.exists() else (r.get("draft") or {}).get("cover_letter", "")
+    left = gap_sentences(text)
+    if left:
+        raise SystemExit("The letter still has a [TODO] or [...] gap:\n  " + "\n  ".join(x.strip() for x in left[:5])
+                         + "\nFill it with Edit letter first; nothing was saved or filled. (Apply for me clears "
+                           "gaps itself in the apply_for_me mode.)")
+
+
+def _form_record(s, r, mode: str, result, letter: str, changes: list | None = None) -> Path:
     base = s.data_dir / "applications" / r["key"]
     named = set(result.before) | set(result.after)
     return records.save(s.data_dir, r["key"], {
         "mode": mode, "kind": "form", "status": result.status, "detail": result.detail, "urls": result.urls,
         "fields": result.fields, "on_submit": result.sent_fields, "files": result.files, "letter": letter,
-        "consents": result.ticked,
+        "letter_changes": changes or [], "consents": result.ticked,
         "screenshots": {"before_submit": [_rel(p, base) for p in result.before],
                         "after_submit": [_rel(p, base) for p in result.after],
                         "pages": [_rel(p, base) for p in result.shots if p not in named]},
@@ -130,8 +145,14 @@ def cmd_apply(s, args):
 
     if args.assist or args.submit:
         _stop_if_closed(store, r)
+    changes: list = []
     if sending:
+        from . import gaps
         r = _ensure_letter(s, store, r)
+        changes = gaps.prepare(s, store, r, ask=input).changes   # stops (nothing sent) when it cannot
+        r = store.get(r["key"])
+    elif args.assist or (r.get("apply_email") and not args.open):
+        _stop_at_gaps(s, r)
     draft = r.get("draft") or {}
     text, letter_pdf = _letter_files(s, r)
     if sending and applying.has_placeholders(text):
@@ -149,7 +170,7 @@ def cmd_apply(s, args):
             rec = records.save(s.data_dir, r["key"], {
                 "mode": mode, "kind": "email", "status": "sent", "detail": f"Sent via {host}; a copy is in Sent.",
                 "to": r["apply_email"], "subject": subject, "files": [p.name for p in attach], "letter": text,
-                "consents": [], "urls": [], "fields": []}, eml=msg.as_bytes())
+                "letter_changes": changes, "consents": [], "urls": [], "fields": []}, eml=msg.as_bytes())
             print(f"Sent your application to {r['apply_email']} with {len(attach)} attachment(s).\n"
                   f"Record with the message as sent: {rec.parent}")
             _mark_applied(s, store, r, f"Send email: sent to {r['apply_email']} (record {rec.name})")
@@ -182,7 +203,7 @@ def cmd_apply(s, args):
         result = assist(target, s, files, wait_first=kind != "company",
                         values_extra={"cover_letter_text": text}, shots=shots, submit=args.submit, letter=text)
         if args.submit and result is not None:
-            rec = _form_record(s, r, mode, result, text)
+            rec = _form_record(s, r, mode, result, text, changes)
             print(f"{result.detail}\nRecord of what was typed, uploaded and ticked: {rec}")
             if result.status == "submitted":
                 _mark_applied(s, store, r, f"Apply for me: submitted, the page confirmed it (record {rec.name})")

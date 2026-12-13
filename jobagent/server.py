@@ -56,7 +56,7 @@ ACTIONS: dict[str, tuple[list[str], bool, bool]] = {
     "assist": (["apply", "{id}", "--assist", "--approve"], True, True),
     # Only in the apply_for_me mode: refused below in assist mode, and cmd_apply checks it again
     "submit": (["apply", "{id}", "--submit"], True, True),
-    "send": (["apply", "{id}", "--send"], True, False),
+    "send": (["apply", "{id}", "--send"], True, True),   # own window: it may ask for a fact the ad wants
     "tailor": (["cv", "tailor", "{id}"], True, True),
     "applied": (["mark", "{id}", "applied"], True, False),
     "mark": (["mark", "{id}", "{status}"], True, False),

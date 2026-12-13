@@ -5,7 +5,7 @@ A record (applications/<job>/records/<time>-form.json or -email.json) holds:
 - every field label with the value the agent typed, and every filled field on the page when submit
   was clicked, whoever typed it (password fields are never filled or read, so no password is ever
   in a record);
-- the files uploaded and the letter text;
+- the files uploaded and the letter text, with every sentence the gap fixer changed (before and after);
 - every consent text that was ticked;
 - the screenshots right before and after the submit (and of every filled page);
 - for an email, the full message as sent (<time>-email.eml next to it).
@@ -94,6 +94,8 @@ def lines(rec: dict) -> list[str]:
             out.append(f"  Screenshot {label.replace('_', ' ')}: {p}")
     if rec.get("eml"):
         out.append(f"  Message as sent: {Path(rec.get('_path', '')).with_name(rec['eml'])}")
+    for c in rec.get("letter_changes") or []:
+        out.append(f"  Letter changed ({c.get('how', '')}): \"{c.get('before', '')}\" -> \"{c.get('after', '')}\"")
     if rec.get("letter"):
         out.append("  Letter:")
         out += [f"    {line}" for line in rec["letter"].splitlines()]
@@ -127,6 +129,10 @@ def html(rec: dict) -> str:
         parts.append("<p>Screenshots: " + escape(", ".join(named)) + "</p>")
     if rec.get("eml"):
         parts.append(f"<p>Message as sent: {escape(rec['eml'])}</p>")
+    if rec.get("letter_changes"):
+        parts.append("<p>Letter sentences changed before sending:</p><ul>" + "".join(
+            f"<li>{escape(c.get('how', ''))}: <s>{escape(c.get('before', ''))}</s> → {escape(c.get('after', ''))}</li>"
+            for c in rec["letter_changes"]) + "</ul>")
     if rec.get("letter"):
         parts.append(f"<details><summary>Letter as sent</summary><pre>{escape(rec['letter'])}</pre></details>")
     parts.append("</details>")
