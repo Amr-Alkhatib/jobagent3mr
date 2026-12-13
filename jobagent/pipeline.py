@@ -24,7 +24,10 @@ def collect_all(settings: Settings) -> list[Job]:
 
     def run(name: str, fn):
         cfg = src.get(name)
-        if not isinstance(cfg, dict) or not cfg.get("enabled", True):
+        if isinstance(cfg, list):        # greenhouse / lever / personio: a list of company ids
+            if not cfg:
+                return
+        elif not isinstance(cfg, dict) or not cfg.get("enabled", True):
             return
         try:
             found = fn()
@@ -44,14 +47,7 @@ def collect_all(settings: Settings) -> list[Job]:
         run("adzuna", lambda: boards.adzuna(search, http))
         run("jooble", lambda: boards.jooble(search, http))
         for name, fn in (("greenhouse", careers.greenhouse), ("lever", careers.lever), ("personio", careers.personio)):
-            ids = src.get(name) or []
-            if ids:
-                try:
-                    found = fn(ids, http)
-                    log.info("%-15s %4d jobs", name, len(found))
-                    jobs.extend(found)
-                except Exception as exc:
-                    log.exception("%s failed: %s", name, exc)
+            run(name, lambda fn=fn, name=name: fn(src[name], http))
         run("smartrecruiters", lambda: careers.smartrecruiters(src["smartrecruiters"], http, keep=_worth_details(settings)))
         run("pinpoint", lambda: careers.pinpoint(src["pinpoint"].get("sites") or [], http))
         run("email_alerts", lambda: email_alerts.collect(src["email_alerts"]))

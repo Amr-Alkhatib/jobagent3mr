@@ -154,3 +154,59 @@ def test_vault_password_rules():
     for _ in range(20):
         pw_ = vault.new_password()
         assert any(c.isupper() for c in pw_) and any(c.isdigit() for c in pw_) and len(pw_) == 20
+
+
+SIGNUP_AND_APPLY = """<!DOCTYPE html><html><body><form onsubmit="return false">
+<label for=e>E-Mail</label><input id=e type=email>
+<label for=p1>Passwort</label><input id=p1 type=password><label for=p2>Passwort wiederholen</label><input id=p2 type=password>
+<button id=both onclick="document.title='APPLIED'">Registrieren und bewerben</button></form></body></html>"""
+
+CODE_FAR_FROM_BUTTON = """<!DOCTYPE html><html><body>
+<div><input id=e type=email><input id=p1 type=password><input id=p2 type=password></div>
+<div><label for=code>Bestätigungscode</label><input id=code name=verificationCode></div>
+<section><p>a</p><input name=a><input name=b><input name=c><input name=d>
+<button onclick="document.title='CONFIRMED-ELSEWHERE'">Confirm</button></section>
+<button onclick="document.title='APPLIED'">Bewerbung bestätigen</button></body></html>"""
+
+
+def test_signup_never_clicks_register_and_apply(pw, tmp_path, profile, monkeypatch):
+    ctx, page = page_with(pw, tmp_path, SIGNUP_AND_APPLY)
+    monkeypatch.setattr(browser, "wait_for_verification", lambda *a, **k: {"code": None, "link": None})
+    prompts = []
+    answers = iter(["y", "", ""])
+    browser.signup(page, ctx, "careers.acme.de", profile, ask=lambda p: prompts.append(p) or next(answers))
+    assert page.title() != "APPLIED"
+    assert any("create-account button yourself" in p for p in prompts)
+    ctx.close()
+
+
+def test_code_is_typed_but_far_away_buttons_are_not_clicked(pw, tmp_path, profile, monkeypatch):
+    ctx, page = page_with(pw, tmp_path, CODE_FAR_FROM_BUTTON)
+    monkeypatch.setattr(browser, "wait_for_verification", lambda *a, **k: {"code": "482913", "link": None})
+    monkeypatch.setattr(browser, "_button", lambda page, pattern, near=None, need_form=False:
+                        None if pattern is browser.SIGNUP_CLICK else _real_button(page, pattern, near, need_form))
+    answers = iter(["y", "", ""])
+    browser.signup(page, ctx, "careers.acme.de", profile, ask=lambda p: next(answers))
+    assert page.input_value("#code") == "482913"
+    assert page.title() not in ("APPLIED", "CONFIRMED-ELSEWHERE")
+    ctx.close()
+
+
+_real_button = browser._button
+
+
+def test_files_are_uploaded_once_and_never_replaced(pw, tmp_path, profile):
+    cv = tmp_path / "CV.pdf"; cv.write_bytes(b"%PDF cv")
+    mine = tmp_path / "MyOwnCV.pdf"; mine.write_bytes(b"%PDF mine")
+    ctx, page = page_with(pw, tmp_path, APPLY_FORM)
+    page.set_input_files("#cv", str(mine))                       # you picked a file yourself
+    uploaded = set()
+    fill_page(page, form_values(profile), {"cv_file": cv}, uploaded)
+    assert page.eval_on_selector("#cv", "e => e.files[0].name") == "MyOwnCV.pdf"
+    # The field the agent filled is not filled again on the next Enter, even if the page cleared it
+    page.eval_on_selector("#im", "e => { e.value = ''; }")
+    first = fill_page(page, form_values(profile), {"cv_file": cv, "enrollment_file": cv}, uploaded)
+    page.eval_on_selector("#im", "e => { e.value = ''; }")
+    again = fill_page(page, form_values(profile), {"cv_file": cv, "enrollment_file": cv}, uploaded)
+    assert any("CV.pdf" in f for f in first) and not any(".pdf" in f for f in again)
+    ctx.close()

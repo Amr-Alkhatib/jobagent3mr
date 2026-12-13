@@ -72,7 +72,12 @@ def test_ask_is_locked_down(fake_claude, monkeypatch):
 
     claude_code.ask("do it", "x", {"type": "object"}, canva=True)
     a = fake_claude()[-1]["args"]
-    assert a[a.index("--allowedTools") + 1] == "mcp__canva" and "--disallowedTools" not in a
+    allowed = a[a.index("--allowedTools") + 1].split(",")
+    assert "mcp__canva__copy-design" in allowed and "mcp__canva__export-design" in allowed
+    assert "mcp__canva" not in allowed and "--disallowedTools" not in a     # never the whole server
+    for risky in ("upload-asset-from-url", "import-design-from-url", "comment-on-design", "publish-brand-template",
+                  "move-item-to-folder", "create-design"):
+        assert f"mcp__canva__{risky}" not in allowed
 
 
 def test_ask_error(fake_claude, monkeypatch):
@@ -100,7 +105,7 @@ def test_login_connects_canva(fake_claude, monkeypatch, home):
 
 
 def test_decide_canva(home):
-    from jobagent.cli import decide_canva
+    from jobagent.cli_cv import decide_canva
     s = load_settings(home)
     assert decide_canva(s, None) is True                      # default true
     (home / "config.yaml").write_text((home / "config.yaml").read_text().replace("use_canva: true", "use_canva: false"))
@@ -125,10 +130,11 @@ def test_cv_polish_in_canva(fake_claude, monkeypatch, home, capsys):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"%PDF")
         return out
-    monkeypatch.setattr(cli, "_download", fake_download)
+    from jobagent import cli_cv
+    monkeypatch.setattr(cli_cv, "_download", fake_download)
     cli.main(["--home", str(home), "cv", "polish", "--prompt", "keep it one page"])
     call = fake_claude()[-1]
-    assert "mcp__canva" in call["args"]
+    assert any(x.startswith("mcp__canva__") for x in call["args"])
     assert "NEVER modify the original" in call["stdin"] and "keep it one page" in call["stdin"]
     assert got["url"] == "https://export.canva.com/x.pdf"
     assert "Fixed dates" in capsys.readouterr().out
@@ -192,3 +198,63 @@ def test_one_year_token_is_passed_from_the_credential_store(fake_claude, monkeyp
     assert not claude_code.has_token() and "CLAUDE_CODE_OAUTH_TOKEN" not in claude_code._env()
     vault.put("CLAUDE_CODE_OAUTH_TOKEN", "tok-123")
     assert claude_code.has_token() and claude_code._env()["CLAUDE_CODE_OAUTH_TOKEN"] == "tok-123"
+
+
+class _Resp:
+    """A tiny stand-in for httpx's streamed response."""
+    def __init__(self, status, body=b"", location=""):
+        import httpx
+        self.status_code, self.body = status, body
+        self.headers = {"location": location} if location else {}
+        self.is_redirect = status in (301, 302, 303, 307, 308)
+        self.url = httpx.URL("https://export.canva.com/x")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import httpx
+            raise httpx.HTTPStatusError("bad", request=None, response=None)
+
+    def iter_bytes(self):
+        yield self.body
+
+
+def _fake_http(monkeypatch, responses):
+    import httpx
+    seen = []
+
+    class FakeClient:
+        def __init__(self, **kw):
+            assert kw.get("follow_redirects") is False      # every redirect is checked by hand
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def stream(self, method, url):
+            seen.append(url)
+            return responses[url]
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    return seen
+
+
+def test_canva_export_must_be_a_real_pdf(monkeypatch, tmp_path, capsys):
+    from jobagent import cli_cv as cli
+    out = tmp_path / "CV_tailored.pdf"
+    _fake_http(monkeypatch, {"https://export.canva.com/a": _Resp(200, b"<html>not a pdf</html>")})
+    assert cli._download("https://export.canva.com/a", out) is None and not out.exists()
+    assert "not a PDF" in capsys.readouterr().out
+
+    _fake_http(monkeypatch, {"https://export.canva.com/b": _Resp(302, location="http://evil.example/x.pdf")})
+    assert cli._download("https://export.canva.com/b", out) is None and not out.exists()   # no downgrade to http
+
+    assert cli._download("http://export.canva.com/c", out) is None                          # https only
+
+    seen = _fake_http(monkeypatch, {"https://export.canva.com/d": _Resp(302, location="https://cdn.canva.com/e.pdf"),
+                                    "https://cdn.canva.com/e.pdf": _Resp(200, b"%PDF-1.7 real")})
+    assert cli._download("https://export.canva.com/d", out) == out and out.read_bytes() == b"%PDF-1.7 real"
+    assert seen == ["https://export.canva.com/d", "https://cdn.canva.com/e.pdf"]

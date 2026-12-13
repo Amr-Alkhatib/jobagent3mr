@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .db import Store
 from .referral import is_referral_flag
+from .textutil import host_of, web_url
 
 CSS = """
 body{font:15px/1.5 system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#1d1d1f;background:#fafafa}
@@ -125,7 +126,7 @@ def _apply_buttons(row: dict) -> tuple[list[tuple[str, str, str]], str]:
     from .apply import apply_target
 
     _, kind = apply_target(row)
-    board = row["url"].split("/")[2].removeprefix("www.") if "//" in (row.get("url") or "") else "the job board"
+    board = host_of(web_url(row.get("url") or "")).removeprefix("www.") or "the job board"
     out = []
     if row.get("apply_email"):
         out.append(("Save email draft", "apply",
@@ -184,9 +185,9 @@ def _card(row: dict, data_dir: Path, interactive: bool = False) -> str:
         f"<tr><td>{escape(b['factor'])}</td><td class='p'>{b['points']:+d}</td><td>{escape(b['detail'])}</td></tr>"
         for b in row.get("score_breakdown") or []
     )
-    links = [row["url"], *(row.get("extra_urls") or [])]
+    links = [web_url(u) for u in (row["url"], *(row.get("extra_urls") or []))]  # http(s) only
     link_html = " · ".join(f'<a href="{escape(u)}" rel="noreferrer noopener" target="_blank">'
-                           f'{escape(u.split("/")[2] if "//" in u else u)}</a>' for u in links if u)
+                           f'{escape(host_of(u))}</a>' for u in links if u)
     search = " ".join(x for x in (row["title"], row.get("company") or "", row.get("location") or "")).lower()
     attrs = (f' data-score="{row.get("score") or 0}" data-letter="{1 if draft else 0}"'
              f' data-ref="{1 if any(is_referral_flag(f) for f in all_flags) else 0}" data-q="{escape(search)}"')

@@ -17,7 +17,7 @@ every morning ─▶ collect ─▶ dedupe ─▶ rule filters ─▶ rule score
 
 | Source | How it is used |
 |---|---|
-| Arbeitsagentur | Public jobsuche endpoint documented by [bundesAPI](https://github.com/bundesAPI/jobsuche-api). Few searches, 1.5 s between calls, details only for relevant titles (max 30/day). |
+| Arbeitsagentur | Public jobsuche endpoint documented by [bundesAPI](https://github.com/bundesAPI/jobsuche-api). Few searches, 1 s between calls (`delay_seconds`), full ads only for relevant titles (at most 60 per run, `max_detail_requests`). |
 | Arbeitnow | Free API, no key. |
 | Adzuna, Jooble | Free API keys (put them in `.env`). |
 | Greenhouse, Lever, Personio | Public career-page feeds of companies you list in `config.yaml`. |
@@ -253,4 +253,3 @@ Set up alerts like these instead, each with location Heilbronn (or Stuttgart, Ma
 - **Mail sign-in fails (TUM)**: server `xmail.mwn.de`, port 993, SSL. The username is your TUM ID (like `ab12cde`), not your email address, and the password is your TUM password. Run `jobagent login mail --reset`; it tests the sign-in right away and also tries the `ads\ab12cde` form.
 
 Place coordinates in `jobagent/data/places_de.txt` come from GeoNames (geonames.org), licensed CC BY 4.0.
-"# jobagent3mr" 

@@ -12,22 +12,13 @@ from collections import Counter
 from pathlib import Path
 
 from . import apply as applying
-from . import vault
+from .cli_common import _job, _letter_files, _store
+from .cli_cv import cmd_canva, cmd_cv
+from .cli_setup import cmd_doctor, cmd_login, cmd_secrets
 from .config import load_settings
-from .db import STATUSES, Store
+from .db import STATUSES
 from .digest import build_digest, letter_path, write_letter_files
 from .pipeline import collect_all, draft_candidates, draft_top, filter_and_score, store_jobs
-
-
-def _store(settings) -> Store:
-    return Store(settings.db_path)
-
-
-def _job(store: Store, short: str) -> dict:
-    row = store.get(short)
-    if not row:
-        raise SystemExit(f"No job with id {short!r}. See `jobagent list`.")
-    return row
 
 
 def cmd_run(s, args):
@@ -56,6 +47,9 @@ def cmd_collect(s, args):
     store = _store(s)
     jobs = collect_all(s)
     print(f"Collected {len(jobs)} postings, {store_jobs(store, jobs)} new.")
+
+# Commands that live in their own modules; main() finds every cmd_* by name
+__all__ = ["main", "cmd_canva", "cmd_cv", "cmd_doctor", "cmd_login", "cmd_secrets"]
 
 
 def _print_summary(summary: Counter) -> None:
@@ -155,6 +149,18 @@ def cmd_skip(s, args):
     print("Skipped.")
 
 
+def editor_command(editor: str, path: Path) -> list[str]:
+    """EDITOR may carry arguments ("code --wait"). A plain path with spaces
+    (C:\\Program Files\\...\\notepad++.exe) stays one piece."""
+    import shlex
+
+    plain = editor.strip().strip('"')
+    if Path(plain).is_file():
+        return [plain, str(path)]
+    parts = shlex.split(editor, posix=os.name != "nt")
+    return [part.strip('"') for part in parts] + [str(path)]
+
+
 def cmd_edit(s, args):
     store = _store(s)
     r = _job(store, args.id)
@@ -163,34 +169,12 @@ def cmd_edit(s, args):
     path.touch()
     editor = os.environ.get("EDITOR")
     if editor:
-        subprocess.call([editor, str(path)])
+        subprocess.call(editor_command(editor, path))
     elif sys.platform == "win32":
         os.startfile(path)  # type: ignore[attr-defined]
     else:
         subprocess.call(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
     print(f"Editing {path}. Your saved version is what gets used when you apply.")
-
-
-def _letter_files(s, r) -> tuple[str, Path | None]:
-    """Current letter text (your edits win) and a fresh PDF in your template."""
-    from .documents import html_to_pdf, letter_from_text, letter_html
-
-    draft = r.get("draft") or {}
-    lp = letter_path(s.data_dir, r["key"])
-    text = lp.read_text(encoding="utf-8") if lp.exists() else draft.get("cover_letter", "")
-    if not draft.get("paragraphs") and not text:
-        return text, None
-    language = r.get("language") or "de"
-    letter = letter_from_text(text, draft) if text else draft
-    name = (s.profile.get("name") or "Applicant").replace(" ", "_")
-    company = "".join(c for c in (r.get("company") or "Company") if c.isalnum() or c in " -_").strip().replace(" ", "_")
-    out = s.data_dir / "applications" / r["key"] / f"{company}_Cover_Letter_{name}.pdf"
-    try:
-        html_to_pdf(letter_html(s.profile, letter, language), out, s.section("browser", "channel", default="msedge"))
-    except Exception as exc:
-        print(f"Could not render the letter PDF ({exc}); the text version is still used.")
-        return text, None
-    return text, out
 
 
 def cmd_apply(s, args):
@@ -246,7 +230,10 @@ def cmd_apply(s, args):
                   "then press Enter here to fill the next page.")
         assist(target, s, files, wait_first=kind != "company")
     else:
-        applying.open_link(r["url"])
+        try:
+            applying.open_link(r["url"])
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         print(f"Your letter (PDF + text) and screening answers are in {letter_path(s.data_dir, r['key']).parent}")
     store.set_status(r["key"], "opened", "application page opened")
     print(f"After you submit it yourself: jobagent mark {r['key'][:8]} applied")
@@ -260,268 +247,6 @@ def cmd_letter(s, args):
         webbrowser.open(pdf.resolve().as_uri())
     else:
         print("No draft for this job yet. Run `jobagent draft` first.")
-
-
-def _drafter(s):
-    from .llm import make_drafter
-
-    return make_drafter(s)
-
-
-def decide_canva(s, prompt: str | None, ask=input) -> bool:
-    """use_canva true -> Canva. False -> only if the request mentions Canva, then offer to switch it on."""
-    from .config import set_config_value
-
-    if bool(s.section("use_canva", default=True)):
-        return True
-    if prompt and "canva" in prompt.lower():
-        print("use_canva is false, but your request mentions Canva, so this run uses Canva.")
-        if ask("Set use_canva back to true for next time? [y/N] ").strip().lower() == "y":
-            set_config_value(s.root, "use_canva", "true")
-            print("use_canva is now true in config.yaml.")
-        return True
-    return False
-
-
-def _download(url: str, out: Path) -> Path | None:
-    import httpx
-
-    if not url.startswith("https://"):
-        return None
-    out.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with httpx.Client(timeout=60, follow_redirects=True) as http:
-            resp = http.get(url)
-            resp.raise_for_status()
-        out.write_bytes(resp.content)
-        return out
-    except httpx.HTTPError as exc:
-        print(f"Could not download the PDF ({exc}); open the design link instead.")
-        return None
-
-
-def _report_canva(res: dict, pdf: Path | None) -> None:
-    print(f"Canva: worked on a copy of '{res['source_design']}' -> '{res['new_design_title']}'")
-    if res.get("new_design_url"):
-        print(f"Open it: {res['new_design_url']}")
-    if pdf:
-        print(f"PDF: {pdf}")
-    for c in res.get("changes", []):
-        print(f"  changed: {c}")
-    for c in res.get("suggestions_not_applied", []):
-        print(f"  idea: {c}")
-    for c in res.get("problems", []):
-        print(f"  problem: {c}")
-
-
-def cmd_cv(s, args):
-    from datetime import date
-
-    from .db import row_to_job
-    from .documents import cv_html, html_to_pdf
-
-    out_dir = s.data_dir / "cv"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    use_canva = decide_canva(s, args.prompt)
-    design = s.section("canva_cv_design", default="") or ""
-    row = None
-    if args.action == "tailor":
-        if not args.id:
-            raise SystemExit("Usage: jobagent cv tailor <job id>")
-        row = _job(_store(s), args.id)
-
-    if use_canva:
-        job = row_to_job(row) if row else None
-        res = _drafter(s).canva_cv(args.action, design, args.prompt or "", job)
-        target = (s.data_dir / "applications" / row["key"] / "CV_tailored.pdf" if row
-                  else out_dir / f"CV_polished_{date.today().isoformat()}.pdf")
-        pdf = _download(res.get("export_pdf_url", ""), target)
-        (target.with_suffix(".txt")).write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
-        _report_canva(res, pdf)
-        if row and pdf:
-            print("`jobagent apply` uses this tailored CV for that job. Delete the PDF to go back to your normal CV.")
-        return
-
-    if args.action == "polish":
-        res = _drafter(s).polish_cv()
-        lines = [f"# CV review, {date.today().isoformat()}", "", res["overall"], "", "## Suggestions"]
-        for x in res["suggestions"]:
-            lines += [f"### {x['section']}", f"- **Now:** {x['current']}", f"- **Better:** {x['suggested']}",
-                      f"- **Why:** {x['why']}", ""]
-        lines += ["## Issues", *[f"- {i}" for i in res["issues"]]]
-        out = out_dir / f"cv_review_{date.today().isoformat()}.md"
-        out.write_text("\n".join(lines), encoding="utf-8")
-        print(f"CV review: {out}")
-        return
-    cv = _drafter(s).tailor_cv(row_to_job(row))
-    out = s.data_dir / "applications" / row["key"] / "CV_tailored.pdf"
-    html_to_pdf(cv_html(cv), out, s.section("browser", "channel", default="msedge"))
-    (out.parent / "CV_tailored_changes.txt").write_text("\n".join(cv["changes"]), encoding="utf-8")
-    print(f"Tailored CV: {out}\nWhat changed: {out.parent / 'CV_tailored_changes.txt'}\n"
-          "Check it; `jobagent apply` uses it instead of your normal CV while it exists.")
-
-
-def cmd_canva(s, args):
-    r = _job(_store(s), args.id)
-    text, _ = _letter_files(s, r)
-    prompt = (
-        "Using the Canva connector, create a one-page A4 cover letter design (clean, professional, "
-        "Times-like serif, black text, no photos) and fill it with exactly this content. Do not change the wording.\n\n"
-        f"Sender: {s.profile.get('name')}, {s.profile.get('city')}, {s.profile.get('email')} · {s.profile.get('phone')}\n"
-        f"Recipient: {(r.get('draft') or {}).get('company_name') or r.get('company')}\n"
-        f"Subject: {(r.get('draft') or {}).get('subject', '')}\n\n{text}\n\nThen export it as PDF."
-    )
-    out = s.data_dir / "applications" / r["key"] / "canva_prompt.txt"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(prompt, encoding="utf-8")
-    print(f"Canva prompt saved to {out}.\nPaste it into Claude (Desktop or claude.ai) with the Canva connector on. "
-          "That keeps your Canva sign-in inside Claude instead of in this tool.")
-
-
-def cmd_login(s, args):
-    if args.service == "claude":
-        from . import claude_code
-
-        backend = s.section("llm", "backend", default="claude_code")
-        if backend == "api" or args.api_key:
-            if not vault.ask_and_store("ANTHROPIC_API_KEY", "Claude API key (from platform.claude.com/keys)"):
-                raise SystemExit("No key entered.")
-            from .llm import make_client
-            try:
-                make_client().models.list(limit=1)
-                print("Claude API key works.")
-            except Exception as exc:
-                print(f"Claude did not accept the key: {exc}")
-        if args.token:
-            claude_code.find()
-            if not claude_code.setup_token():
-                raise SystemExit("No token entered. Run `jobagent login claude --token` again.")
-            print("Saved the one-year Claude token in the credential store; jobagent passes it to Claude Code.")
-        if backend == "claude_code" or s.section("use_canva", default=True):
-            claude_code.find()
-            if not claude_code.signed_in():
-                print("Signing in to Claude in your browser (once; Claude Code remembers it)...")
-                claude_code.sign_in()
-            if not claude_code.signed_in():
-                raise SystemExit("Claude sign-in did not finish. Run `jobagent login claude` again.")
-            print("Claude: signed in.")
-            if s.section("use_canva", default=True):
-                state = claude_code.connect_canva()
-                print("Canva: connected." if state == "connected" else
-                      f"Canva: {state}. Run `jobagent login claude` again, or `claude mcp login canva`.")
-        return
-    if args.service == "canva":
-        from . import claude_code
-        print(f"Canva: {claude_code.connect_canva()}")
-    elif args.service == "mail":
-        from . import mailbox
-        host, port, user, _ = mailbox.settings()
-        if args.reset or not user:
-            prompt = "Mailbox username (for TUM: your TUM ID like ab12cde, not your email)"
-            user = input(f"{prompt}{f' [{user}]' if user else ''}: ").strip() or user
-            if "@" in user and host.endswith("mwn.de"):
-                user = user.split("@")[0]
-                print(f"Using {user!r}: TUM mail wants the TUM ID, not the address.")
-            if user:
-                vault.put("IMAP_USER", user)  # kept in Credential Manager, not in any file
-        print(f"Mailbox {user or '?'} on {host}:{port}")
-        if args.reset or not vault.get("IMAP_PASSWORD"):
-            vault.ask_and_store("IMAP_PASSWORD", "Mailbox password (TUM password)")
-        print("Testing the sign-in...")
-        try:
-            imap = mailbox.open_imap()
-            folders = [f.decode(errors="replace") for f in (imap.list()[1] or [])]
-            imap.logout()
-        except mailbox.MailLoginError as exc:
-            raise SystemExit(f"Mail sign-in failed: {exc}\nTry again with: jobagent login mail --reset")
-        print(f"Mail sign-in works (as {vault.get('IMAP_USER')}). Saved in the Windows credential store.")
-        drafts = os.environ.get("IMAP_DRAFTS_FOLDER", "Drafts")
-        if folders and not any(f'"{drafts}"' in f or f.endswith(f" {drafts}") for f in folders):
-            names = [f.rsplit(' "/" ', 1)[-1].strip('"') for f in folders]
-            guess = next((n for n in names if n.lower() in ("entwürfe", "drafts", "entw&apw-rfe")), None)
-            print(f"Note: no folder named {drafts!r}. Your folders: {', '.join(names[:15])}"
-                  + (f"\nSet IMAP_DRAFTS_FOLDER={guess} in .env" if guess else ""))
-    elif args.service == "tum":
-        if not os.environ.get("TUM_ID"):
-            print("Also put TUM_ID=<your TUM ID, e.g. ab12cde> in .env")
-        vault.ask_and_store("TUM_PASSWORD")
-        print("Saved to the credential store.")
-    elif args.service in ("adzuna", "jooble"):
-        names = ["ADZUNA_APP_ID", "ADZUNA_APP_KEY"] if args.service == "adzuna" else ["JOOBLE_API_KEY"]
-        for name in names:
-            if vault.ask_and_store(name, vault.KNOWN[name]):
-                print(f"Saved {name} to the credential store.")
-        from .sources.boards import check_keys
-        for ok, text in check_keys():
-            if text.lower().startswith(args.service):
-                print(f"[{'ok' if ok else '--'}] {text}")
-    else:
-        name = args.service.upper()
-        if name not in vault.KNOWN:
-            import difflib
-            close = difflib.get_close_matches(name, list(vault.KNOWN) + ["ADZUNA", "JOOBLE", "CLAUDE", "MAIL", "TUM"], n=1)
-            raise SystemExit(f"Unknown name {args.service!r}." + (f" Did you mean: jobagent login {close[0].lower()}" if close else "")
-                             + "\nKnown: claude, canva, mail, tum, adzuna, jooble")
-        vault.ask_and_store(name, vault.KNOWN.get(name, name))
-        print(f"Saved {name} to the credential store.")
-
-
-def cmd_doctor(s, args):
-    """Checks every sign-in and setting without changing anything."""
-    import shutil
-
-    from . import claude_code
-
-    def line(ok, text):
-        print(f"[{'ok' if ok else '--'}] {text}")
-
-    line(shutil.which("claude") is not None, "Claude Code installed")
-    if shutil.which("claude"):
-        line(claude_code.signed_in(), "Claude signed in")
-        line(claude_code.has_token(), "One-year Claude token for the daily scheduled run" + (
-            "" if claude_code.has_token() else ": not set (the normal sign-in must be renewed now and then; "
-            "run `jobagent login claude --token`)"))
-        hints = claude_code.network_report()
-        line(not any("Likely the cause" in h for h in hints),
-             "Proxy and ANTHROPIC_BASE_URL settings" + ("" if hints else ": none set"))
-        for hint in hints:
-            print(f"     {hint}")
-        for ok, text in claude_code.reachability():
-            line(ok, text)
-        print("     Sending one tiny test message through Claude Code (up to 60 s) ...", flush=True)
-        ok, said = claude_code.check_connection()
-        line(ok, f"Claude answers: {said}" if ok else f"Claude Code cannot reach Claude: {said}")
-        state = claude_code.canva_state()
-        line(state == "connected", f"Canva MCP: {state} (use_canva: {s.section('use_canva', default=True)})")
-    line(bool(vault.get("IMAP_PASSWORD")) and bool(vault.get("IMAP_USER")), "Mailbox sign-in (jobagent login mail)")
-    from .sources.boards import check_keys
-    for ok, text in check_keys():
-        line(ok, text)
-    from .config import DOTENV_IGNORED
-    for n, text in DOTENV_IGNORED:
-        what = ("It looks like a Claude token: remove it from .env and run `jobagent login claude --token`, "
-                "which keeps it in the credential store" if text.startswith("sk-ant") else
-                "Write it as NAME=value, or remove it")
-        line(False, f".env line {n} has no NAME= in front, so it is ignored. {what}")
-    line((s.root / s.section("apply", "cv_pdf", default="cv/CV.pdf")).exists(), "CV PDF present")
-    todos = [k for k, v in s.profile.items() if isinstance(v, str) and "TODO" in v]
-    todos += [f"{k}.{kk}" for k, v in s.profile.items() if isinstance(v, dict)
-              for kk, vv in v.items() if isinstance(vv, str) and "TODO" in vv]
-    line(not todos, "profile.yaml complete" + (f" (TODO: {', '.join(todos)})" if todos else ""))
-
-
-def cmd_secrets(s, args):
-    if args.action == "list":
-        for name, hint in vault.KNOWN.items():
-            print(f"{'set    ' if vault.get(name) else 'not set'}  {name:<18} {hint}")
-        for d in vault.portal_domains():
-            print(f"account  {d}")
-    elif args.action == "forget":
-        if args.name.startswith("portal:"):
-            vault.delete_portal_account(args.name.split(":", 1)[1])
-        else:
-            vault.delete(args.name)
-        print(f"Removed {args.name}.")
 
 
 def cmd_mark(s, args):
