@@ -69,6 +69,44 @@ def test_adzuna_with_keys(monkeypatch):
     assert jobs[0].title == "Werkstudent SQL" and jobs[0].partial
 
 
+def test_jooble_stops_after_a_rate_limit_with_one_warning(monkeypatch, caplog):
+    waits = []
+    monkeypatch.setattr(boards.time, "sleep", waits.append)
+    monkeypatch.setenv("JOOBLE_API_KEY", "secret-key")
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429, headers={"Retry-After": "2"})
+
+    search = {"queries": ["Werkstudent", "Working Student", "Tutor"], "locations": ["Heilbronn", "Stuttgart"]}
+    with caplog.at_level("WARNING", logger="jobagent.sources.boards"):
+        assert boards.jooble(search, mock(handler)) == []
+    assert len(calls) == 2                      # the first search, and one retry after the wait it asked for
+    assert waits == [2.0]
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "HTTP 429" in warnings[0] and "other 6 of 6" in warnings[0]
+    assert "secret-key" not in caplog.text
+
+
+def test_a_short_rate_limit_is_waited_out(monkeypatch):
+    monkeypatch.setattr(boards.time, "sleep", lambda s: None)
+    monkeypatch.setenv("JOOBLE_API_KEY", "k")
+    answers = iter([httpx.Response(429), httpx.Response(200, json={"jobs": [
+        {"id": 1, "title": "Werkstudent", "company": "Acme", "location": "Heilbronn", "link": "https://x/1"}]})])
+    jobs = boards.jooble({"queries": ["Werkstudent"], "locations": ["Heilbronn"]}, mock(lambda r: next(answers)))
+    assert [j.title for j in jobs] == ["Werkstudent"]
+
+
+def test_adzuna_also_stops_after_a_rate_limit(monkeypatch):
+    monkeypatch.setattr(boards.time, "sleep", lambda s: None)
+    monkeypatch.setenv("ADZUNA_APP_ID", "id")
+    monkeypatch.setenv("ADZUNA_APP_KEY", "key")
+    calls = []
+    boards.adzuna({"queries": ["a", "b"]}, mock(lambda r: calls.append(r) or httpx.Response(429)))
+    assert len(calls) == 2
+
+
 def test_greenhouse_lever_personio():
     gh = {"jobs": [{"id": 7, "title": "Working Student Data", "location": {"name": "Remote - Germany"},
                     "absolute_url": "https://boards.greenhouse.io/acme/jobs/7", "updated_at": "2026-12-01T00:00:00-05:00",

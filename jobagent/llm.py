@@ -156,7 +156,8 @@ DRAFT_TASK = """Draft an application for the job below.
      Heilbronn) and the angle they bring;
   2) evidence: 2-3 concrete experiences or projects from the CV with their real numbers, tied to the ad's tasks;
   3) what excites them about this specific role, how their projects map to it, and their language levels;
-  4) logistics (location/commute or remote, hours per week, start date), thanks, and interview request.
+  4) logistics (on-site days, commute or remote work only as <screening_facts> states them for this job's
+     location; hours per week, start date), thanks, and interview request.
 - Referral and partnership: follow <referral> below exactly.
 - closing: "Sincerely," in English, "Mit freundlichen Grüßen" in German.
 - selected_projects: the 2-3 most relevant projects or roles, best first.
@@ -167,6 +168,9 @@ DRAFT_TASK = """Draft an application for the job below.
   the letter and the answers wherever they fit, word for word where it matters. Write [TODO: <the fact>]
   only for a fact that is in neither the profile, the CV nor <screening_facts>, and name the fact
   plainly inside it (for example [TODO: Gehaltsvorstellung]).
+- Never promise on-site days, commuting, relocation, travel or remote work beyond what <screening_facts>
+  says for this job's location. When the ad requires on-site days and the facts do not cover them, write
+  [TODO: on-site days] (German: [TODO: Präsenztage]) instead of a promise.
 
 <screening_facts>
 {facts}
@@ -302,8 +306,9 @@ GAP_FIX_SCHEMA = {
     "additionalProperties": False,
 }
 
-GAP_FIX_TASK = """Some sentences of the student's motivation letter still have gaps ([TODO: ...] or [...]).
-Return each sentence below without its gap, in the letter language ({language}).
+GAP_FIX_TASK = """Some sentences of the student's motivation letter still have gaps ([TODO: ...] or [...]), or say
+something about the student that their data does not support. Return each sentence below without its
+gap or that statement, in the letter language ({language}).
 
 - action "rewrite": the missing fact is not in the student's data. Rewrite the sentence so it no longer
   needs it, or leave out the clause that needs it. Never guess, estimate or invent the fact or any
@@ -311,6 +316,8 @@ Return each sentence below without its gap, in the letter language ({language}).
 - action "fill_or_rewrite": fill the gap only with a fact that is literally in the profile, its
   screening_facts or the CV above; if it is not there, rewrite as for "rewrite". A gap about the
   company or the job (a contact name, an address) is rewritten in a neutral way.
+- action "drop_claim": `missing` names a statement about the student that their data does not support.
+  Rewrite the sentence without that statement; do not put another claim in its place.
 - Change nothing else in the sentence: same meaning, tone and formal address; no em dashes.
 - If nothing worth saying is left, return an empty string for that sentence.
 Return every id exactly once.

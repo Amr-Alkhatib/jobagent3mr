@@ -10,10 +10,12 @@ me" on a job (or ran `jobagent apply <id> --submit`). In assist mode it refuses 
 3. Required privacy/terms boxes are ticked (when `accept_required_consent` is on); optional ones
    (newsletter, talent pool, other positions, longer data retention) never are.
 4. A "my answers are true / complete" box is ticked only when every required field on the page was
-   filled from your profile, CV, letter or screening facts, or by you in the window. If the agent
-   guessed anything on that page, it stops and asks.
-5. It stops and asks (the window stays open: fix it there and press Enter, or skip the job) at:
-   a captcha (you solve it, then it goes on), a required field it cannot fill, a file the form
+   filled from your profile, CV, letter or screening facts, or by you (in the terminal or the
+   window). If the agent guessed anything on that page, it stops and asks.
+5. A required question your profile has no answer for is asked in the terminal (answers.py): you
+   type the answer or pick a choice, it goes into the form, and you can keep it for later forms.
+   It stops and asks (the window stays open: fix it there and press Enter, or skip the job) at:
+   a captcha (you solve it, then it goes on), a required field you left for the window, a file the form
    wants that you do not have, anything about payment, a page it does not understand, an error after
    submitting, a page in a language it has no guard words for (today anything but German and English).
 6. Screenshots of each filled page, right before the submit and after it, go to the job's folder.
@@ -32,7 +34,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import modes
+from . import answers, modes
 from . import sites as sites_mod
 from .apply import has_placeholders, is_board_link
 # What the page shows (captcha, empty required fields, payment, language, confirmation) and the
@@ -378,8 +380,15 @@ def run(page, context, settings, files: dict, values: dict, folder: Path | None,
             for label in tick_required_consent(page):
                 res.ticked.append(label)
                 print(f"  ticked (required): {label[:110]}")
-        # Required fields it could not fill, and files the form would not take: yours to do
+        # Required fields your profile has no answer for: asked in the terminal (answers.py), then
+        # whatever is left, and files the form would not take, are yours to do in the window
         missing = required_missing(page)
+        if missing:
+            answered: list[dict] = []
+            answers.ask_required(page, ask, settings.data_dir, answered)
+            res.fields += [{"step": step, **f} for f in answered]
+            typed += answered
+            missing = required_missing(page)
         while missing or problems:
             shoot(page, folder, f"step{step}-missing", res.shots)
             why = ("These required fields are still empty: " + "; ".join(missing[:8]) if missing else

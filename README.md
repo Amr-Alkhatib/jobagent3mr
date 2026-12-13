@@ -285,13 +285,19 @@ page:
    Optional boxes stay empty. A "my answers are true and complete" box is ticked only when every
    required answer on that page came from your profile, CV, letter or you; if it guessed anything
    there, it stops and asks.
-5. **It stops and asks** (the window comes to the front and the terminal beeps; fix it in the window
+5. **A required question your profile has no answer for is asked in the terminal**, e.g. "The form
+   asks (required): Wie haben Sie von uns erfahren?" with the choices numbered for a dropdown or
+   radio buttons. Type the answer or the number and it goes into the form. Then "Use this answer when
+   another form asks the same? [Y/n]": yes keeps it on your computer (`data/form_answers.json`), and
+   the next form with that question gets it without asking. Enter instead of an answer leaves the
+   field to you in the browser window.
+6. **It stops and asks** (the window comes to the front and the terminal beeps; fix it in the window
    and press Enter, or `s` to skip the job) at: a CAPTCHA (you solve it, it goes on; the small
-   reCAPTCHA badge in the corner needs nothing), a required field it can't fill, a file the form
+   reCAPTCHA badge in the corner needs nothing), a required field you left for the window, a file the form
    wants that you don't have, anything about payment, a page it doesn't understand, an error after
    submitting, and a page in a language it has no button and consent words for (today anything but
    German and English).
-6. Clicks Next until the last page, takes a screenshot, clicks Submit, and reads the result: a
+7. Clicks Next until the last page, takes a screenshot, clicks Submit, and reads the result: a
    confirmation page marks the job **applied** and starts the follow-up timer. Without a clear
    confirmation the job is marked **not confirmed** (the follow-up timer starts too); check the
    screenshots and run `jobagent mark <id> applied` if it went through.
@@ -325,16 +331,42 @@ computer, and never makes a fact up:
    and that question is never asked again either.
 3. **Rewrite instead of inventing.** Anything else (the ad didn't ask for it, or there is no fact to
    look up) goes to Claude, which rewrites only that sentence so it no longer needs the fact.
-4. **Check again.** No `[TODO]` or `[...]` may be left, every number in the letter must appear in
-   your profile, CV, config or the ad, and Claude checks each changed letter for statements about
-   you that your profile, screening facts and CV do not support. If any check fails, nothing is
-   sent and the sentence is shown.
+4. **Check again, and ask you.** No `[TODO]` or `[...]` may be left, every number in the letter must
+   appear in your profile, CV, config or the ad, and Claude checks each changed letter for statements
+   about you that your profile, screening facts and CV do not support. A sentence that fails becomes
+   a question in the terminal, before the company's page is opened:
+   - a statement Claude can't find in your data: "Is it true? [y/N]". **y** keeps it (for this job;
+     you're not asked about it again), then "Use it for every later letter too?": **y** saves the
+     sentence under `screening_facts`, or type a general version to save instead. **n** (or Enter)
+     has Claude rewrite the sentence without it, and the new sentence is checked again.
+   - a number that isn't in your data or the ad: "Is it right? [y/N]", the same way.
+   - a gap that is still there: "What goes in [TODO: ...]?" Type it, or press Enter to have the
+     sentence rewritten without it.
+
+   Ctrl+C stops at any question and nothing is sent. Without a terminal (a scheduled run) nothing is
+   sent: it shows the sentence, and **Apply for me** on the job's card asks you.
 5. **Record.** The before and after of every changed sentence goes into the job's history and the
    record of what was sent (`jobagent show <id>`, and the card).
 
 To avoid gaps in the first place, the drafting prompt already gets your screening facts, and
 `jobagent profile gaps` lists the facts earlier letters needed that you have not given yet (with how
 many letters needed each) and asks for them in one go.
+
+On-site days and commuting are only promised as `screening_facts: on_site` says. Write where you can
+be in person there once, for example:
+
+```yaml
+screening_facts:
+  on_site: "I can always be on site for SAP and osapiens, and for any company located in Baden-Württemberg,
+    on as many days a week as the job asks (I commute from Heilbronn); on the other days I can work remotely."
+```
+
+Letters for those jobs then use it without asking. For a job elsewhere that requires office days,
+the letter leaves the promise out, and if the ad asks and you have no `on_site` yet, Apply for me
+asks you once.
+
+An older config with `auto_submit: true` still works; Apply for me offers to update the line to
+`mode: apply_for_me` for you (y/n), keeping the rest of the file.
 
 The site rules and the closed-posting signs follow the notes of
 [AIHawk](https://github.com/feder-cr/Jobs_Applier_AI_Agent) (MIT licence); the code is our own.
@@ -371,6 +403,10 @@ Both are free and take a few minutes. The keys go into the Windows credential st
 3. Run `jobagent login jooble` and paste it. `jobagent doctor` shows whether both keys work.
 
 The next `jobagent run` uses them automatically and prints how many jobs each one found.
+
+Both limit how often one key may search. When one answers "too many requests" (HTTP 429), the agent
+waits as asked (at most 30 seconds) and tries once more; if it is still refused, it prints one line
+and skips that source's other searches for this run. The next run tries again.
 
 ## Better job alerts (LinkedIn, Indeed, StepStone)
 

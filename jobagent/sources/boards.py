@@ -41,6 +41,36 @@ def arbeitnow(cfg: dict, http: httpx.Client | None = None) -> list[Job]:
     return jobs
 
 
+RETRY_AFTER_MAX = 30   # seconds: a longer wait than this is a used-up quota, not a short burst
+
+
+def _retry_after(resp: httpx.Response) -> float:
+    """How long the service asks us to wait (Retry-After in seconds), at most RETRY_AFTER_MAX."""
+    try:
+        return max(1.0, min(float(resp.headers.get("Retry-After", "")), RETRY_AFTER_MAX))
+    except ValueError:
+        return 10.0
+
+
+def _send(request) -> httpx.Response:
+    """One request; on HTTP 429 (too many requests) it waits as the service asks and tries once more."""
+    resp = request()
+    if resp.status_code == 429:
+        time.sleep(_retry_after(resp))
+        resp = request()
+    resp.raise_for_status()
+    return resp
+
+
+def _rate_limited(exc: Exception) -> bool:
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
+
+
+def _stop_note(name: str, done: int, total: int) -> None:
+    log.warning("%s: too many requests (HTTP 429), so its other %d of %d searches were skipped this run. "
+                "%s limits how often one key may search; the next run tries again.", name, total - done, total, name)
+
+
 def _safe_error(exc: Exception) -> str:
     """The error without the request URL: Adzuna and Jooble put the key in the URL."""
     if isinstance(exc, httpx.HTTPStatusError):
@@ -62,7 +92,8 @@ def adzuna(search: dict, http: httpx.Client | None = None) -> list[Job]:
     log.info("Adzuna: app id from %s, app key from %s", id_from, key_from)
     http = http or client()
     jobs = []
-    for query, city in [(q, c) for q in search.get("queries", []) for c in search_locations(search)]:
+    pairs = [(q, c) for q in search.get("queries", []) for c in search_locations(search)]
+    for done, (query, city) in enumerate(pairs):
         params = {
             "app_id": app_id, "app_key": app_key, "what": query,
             "where": city, "distance": search.get("radius_km", 25),
@@ -70,10 +101,12 @@ def adzuna(search: dict, http: httpx.Client | None = None) -> list[Job]:
             "content-type": "application/json",
         }
         try:
-            resp = http.get("https://api.adzuna.com/v1/api/jobs/de/search/1", params=params)
-            resp.raise_for_status()
+            resp = _send(lambda: http.get("https://api.adzuna.com/v1/api/jobs/de/search/1", params=params))
             results = resp.json().get("results", [])
         except (httpx.HTTPError, ValueError) as exc:
+            if _rate_limited(exc):
+                _stop_note("Adzuna", done, len(pairs))
+                break
             log.warning("Adzuna %r failed: %s", query, _safe_error(exc))
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
                 break   # wrong keys: every other search fails the same way
@@ -98,14 +131,17 @@ def jooble(search: dict, http: httpx.Client | None = None) -> list[Job]:
         return []
     http = http or client()
     jobs = []
-    for query, city in [(q, c) for q in search.get("queries", []) for c in search_locations(search)]:
+    pairs = [(q, c) for q in search.get("queries", []) for c in search_locations(search)]
+    for done, (query, city) in enumerate(pairs):
         body = {"keywords": query, "location": city,
                 "radius": str(search.get("radius_km", 25)), "page": "1"}
         try:
-            resp = http.post(f"https://jooble.org/api/{key}", json=body)
-            resp.raise_for_status()
+            resp = _send(lambda: http.post(f"https://jooble.org/api/{key}", json=body))
             results = resp.json().get("jobs", [])
         except (httpx.HTTPError, ValueError) as exc:
+            if _rate_limited(exc):
+                _stop_note("Jooble", done, len(pairs))
+                break
             log.warning("Jooble %r failed: %s", query, _safe_error(exc))
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
                 break
