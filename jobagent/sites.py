@@ -44,9 +44,12 @@ SITES: tuple[Site, ...] = (
     Site("Lever", ("jobs.lever.co", "jobs.eu.lever.co"), apply_path="/apply",
          cv_input='input[name="resume"]', submit="#btn-submit",
          done_url=("/thanks", "leverappid="), done_text=("application submitted",)),
-    Site("SmartRecruiters", ("jobs.smartrecruiters.com",), open_form="#st-apply",
+    # SAP's own job site (jobs.sap.com) sends "Apply now" here. The form is built from web components
+    # (the fields sit in their shadow roots; deepdom.py reads them) and confirms on /success.
+    Site("SmartRecruiters", ("jobs.smartrecruiters.com", "careers.smartrecruiters.com"), open_form="#st-apply",
          cv_button="[data-test='resume-upload'] div", next_button="button:has-text('Next')",
-         submit="[data-test='footer-submit']"),
+         submit="[data-test='footer-submit']", done_url=("/success",),
+         done_text=("application submitted", "bewerbung wurde übermittelt", "bewerbung übermittelt")),
     Site("Workday", ("myworkdayjobs.com", "myworkdaysite.com"), apply_path="/apply",
          open_form='[data-automation-id="applyManually"]',
          cv_input='[data-automation-id="file-upload-input-ref"]',

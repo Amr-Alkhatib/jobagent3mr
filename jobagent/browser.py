@@ -32,6 +32,7 @@ from urllib.parse import urlparse
 
 from . import vault
 from .apply import is_board_link
+from .deepdom import deep
 from .mailcodes import link_allowed, wait_for_verification
 
 log = logging.getLogger("jobagent.browser")
@@ -254,10 +255,10 @@ def form_values(profile: dict) -> dict[str, str]:
 
 # ---------- page inspection and filling ----------
 
-DESCRIBE_JS = r"""
+DESCRIBE_JS = deep(r"""
 () => {
   const out = [];
-  const els = document.querySelectorAll('input, select, textarea');
+  const els = deepAll('input, select, textarea');
   let i = 0;
   for (const el of els) {
     const r = el.getBoundingClientRect();
@@ -266,10 +267,10 @@ DESCRIBE_JS = r"""
     const idx = 'ja' + (i++);
     el.setAttribute('data-jobagent', idx);
     let label = '';
-    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) label = l.innerText; }
+    if (el.id) { const l = labelFor(el); if (l) label = l.innerText; }
     if (!label) { const l = el.closest('label'); if (l) label = l.innerText; }
     if (!label && el.getAttribute('aria-labelledby')) {
-      label = el.getAttribute('aria-labelledby').split(' ').map(id => (document.getElementById(id)||{}).innerText||'').join(' ');
+      label = el.getAttribute('aria-labelledby').split(' ').map(id => (byId(el, id)||{}).innerText||'').join(' ');
     }
     if (!label) {  // nearby text, but only from a wrapper that holds this one field
       const p = el.parentElement;
@@ -279,11 +280,12 @@ DESCRIBE_JS = r"""
       placeholder: el.placeholder || '', aria: el.getAttribute('aria-label') || '',
       autocomplete: el.getAttribute('autocomplete') || '', label: (label||'').trim().slice(0, 120),
       value: el.type === 'file' ? '' : (el.value || ''), files: el.type === 'file' ? el.files.length : 0,
-      accept: el.type === 'file' ? (el.accept || '') : '', required: el.required});
+      accept: el.type === 'file' ? (el.accept || '') : '', required: el.required,
+      combo: el.getAttribute('role') === 'combobox' || ['list', 'both'].includes(el.getAttribute('aria-autocomplete') || '')});
   }
   return out;
 }
-"""
+""")
 
 
 def _frames(page):
@@ -384,11 +386,39 @@ def fill_page(page, values: dict[str, str], files: dict[str, Path], uploaded: se
                         typed.append({"label": label[:120], "key": key, "value": pick})
                     continue
                 loc.fill(value)
+                if d.get("combo"):
+                    value = _pick_suggestion(frame, loc, value)
                 filled.append(f"{label[:40]} -> {key}")
                 typed.append({"label": label[:120], "key": key, "value": value})
             except Exception as exc:
                 log.info("Could not fill %s: %s", label, exc)
     return filled
+
+
+def _pick_suggestion(frame, loc, value: str) -> str:
+    """A field that suggests as you type (a city, say) takes only a picked suggestion. Once the list
+    shows, clicks the suggestion that is the typed word ("Heilbronn, Germany"), else one that holds it,
+    else the first; never presses Enter, which could send the form. Returns what the field holds then."""
+    try:
+        frame.wait_for_selector("[role=option]", state="visible", timeout=2500)
+    except Exception:
+        return value          # no list showed: the typed text stays
+    try:
+        options = [o for o in frame.locator("[role=option]").all() if o.is_visible()]
+        wanted = value.lower().strip()
+        texts = [(o.inner_text(timeout=1000) or "").lower().strip() for o in options]
+
+        def rank(text: str) -> int:   # the same word first ("Heilbronn, Germany"), then one that has it
+            if text == wanted or re.match(re.escape(wanted) + r"(?![\w-])", text):
+                return 0
+            return 1 if wanted in text else 2
+        best = min(range(len(options)), key=lambda i: rank(texts[i]))
+        options[best].click(timeout=3000)
+        frame.wait_for_timeout(300)
+        return loc.input_value(timeout=1000) or value
+    except Exception as exc:
+        log.info("Could not pick a suggestion: %s", exc)
+        return value
 
 
 def auth_state(page) -> str:

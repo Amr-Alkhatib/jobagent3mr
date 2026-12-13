@@ -282,6 +282,9 @@ page:
    and reads the verification code from the portal's own sender. If you already have an account on
    a portal, sign in once with **Open and fill form** so it is saved.
 4. Fills every field it knows, uploads your CV and letter, and ticks required privacy/terms boxes.
+   This also works on forms built from web components and forms inside a frame, such as
+   SmartRecruiters (where SAP's own job site, jobs.sap.com, sends "Apply now"). A field that
+   suggests as you type, such as a city, gets the matching suggestion clicked.
    Optional boxes stay empty. A "my answers are true and complete" box is ticked only when every
    required answer on that page came from your profile, CV, letter or you; if it guessed anything
    there, it stops and asks.
