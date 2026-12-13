@@ -1,0 +1,15 @@
+# Secrets and personal data: never commit these
+.env
+config.yaml
+profile.yaml
+cv/
+data/
+*.pdf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/

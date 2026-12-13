@@ -1,0 +1,64 @@
+# Copy to profile.yaml and replace with your real data. profile.yaml is git-ignored.
+# The scoring rules read ONLY this file, so keep skills honest and specific.
+
+name: "Max Mustermann"
+email: "max@example.com"
+phone: "+49 170 0000000"
+city: "Heilbronn"
+linkedin: ""
+github: ""
+
+education:
+  degree: "B.Sc. Wirtschaftsinformatik"
+  university: "TUM Campus Heilbronn"
+  semester: 3
+  expected_graduation: "2028"
+
+form_data:
+  salutation: "Herr"
+  street: "Musterstraße 1"
+  postal_code: "74072"
+  country: "Germany"
+  source: "Online job board"
+
+available_from: "2027-01-01"
+hours_per_week: 20
+
+# CEFR levels: A1 A2 B1 B2 C1 C2 native
+languages:
+  german: B2
+  english: C1
+
+# skill: weight (1 = nice to have, 3 = core skill). Matched against job title and text.
+skills:
+  python: 3
+  sql: 3
+  data analysis: 2
+  pandas: 2
+  machine learning: 2
+  excel: 1
+  power bi: 1
+  git: 1
+  java: 1
+  mathematik: 2
+  statistics: 2
+
+# Words for your field of study; a match adds a few points
+study_keywords: [informatik, wirtschaftsinformatik, data science, mathematik, computer science, information systems, management]
+
+# Topics you do not want; each match costs points
+avoid_keywords: [sap abap, call center, vertrieb, sales, kaltakquise]
+
+projects:
+  - name: "Price prediction model"
+    summary: "Built a gradient-boosting model predicting used-car prices from 50k listings (Python, scikit-learn)."
+    skills: [python, machine learning, pandas]
+  - name: "Student tutoring"
+    summary: "Tutored first-semester students in Analysis and Linear Algebra for two semesters."
+    skills: [mathematik, teaching]
+
+# Standard answers for screening questions; the drafter reuses these
+screening_facts:
+  work_permit: "EU citizen, no work permit needed"
+  salary_expectation: "In line with the usual working-student rate in the region"
+  notice_period: "Can start immediately"

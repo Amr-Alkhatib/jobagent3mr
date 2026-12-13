@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="$lang">
+<head>
+<meta charset="utf-8">
+<title>$title</title>
+<style>
+  @page { size: A4; margin: 25mm 25mm 22mm 25mm; }
+  body { font-family: "Times New Roman", Times, "Liberation Serif", serif; font-size: 11pt; line-height: 1.3;
+         color: #000; margin: 0; }
+  .block { margin: 0 0 9pt 0; }
+  .block div { margin: 0; }
+  .subject { font-weight: bold; margin: 0 0 9pt 0; }
+  p { margin: 0 0 9pt 0; text-align: justify; }
+  .closing { margin-top: 9pt; }
+</style>
+</head>
+<body>
+  <div class="block">$sender</div>
+  <div class="block">$recipient</div>
+  <div class="block">$date</div>
+  <div class="subject">$subject</div>
+  <p>$salutation</p>
+  $paragraphs
+  <p class="closing">$closing</p>
+  <div>$name</div>
+</body>
+</html>
