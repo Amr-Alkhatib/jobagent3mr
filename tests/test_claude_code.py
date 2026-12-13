@@ -24,6 +24,13 @@ if args[:2] == ["auth", "status"]:
 if args[:2] == ["mcp", "list"]:
     print(os.environ.get("FAKE_MCP_LIST", ""))
     sys.exit(0)
+if args and args[0] == "-p" and "stream-json" in args:
+    streams = json.loads(os.environ["FAKE_STREAMS"])
+    counter = os.environ["FAKE_CLAUDE_LOG"] + ".n"
+    n = int(open(counter).read()) if os.path.exists(counter) else 0
+    open(counter, "w").write(str(n + 1))
+    print(streams[min(n, len(streams) - 1)])
+    sys.exit(0)
 if args and args[0] == "-p":
     print(os.environ["FAKE_RESULT"])
     sys.exit(0)
@@ -117,12 +124,31 @@ def test_decide_canva(home):
     assert "use_canva: true" in (home / "config.yaml").read_text()   # switched back on
 
 
+def _stream(calls, out):
+    """A stream-json transcript: each (tool, input, result) as a tool call and its result, then the result."""
+    lines = []
+    for i, (tool, inp, res) in enumerate(calls):
+        lines.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": f"t{i}", "name": f"mcp__canva__{tool}", "input": inp}]}})
+        lines.append({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": f"t{i}", "content": res}]}})
+    lines.append({"type": "result", "subtype": "success", "is_error": False, "structured_output": out})
+    return "\n".join(json.dumps(x) for x in lines)
+
+
 def test_cv_polish_in_canva(fake_claude, monkeypatch, home, capsys):
     from jobagent import cli
-    res = {"source_design": "My CV", "new_design_title": "CV polished", "new_design_url": "https://www.canva.com/design/X",
-           "export_pdf_url": "https://export.canva.com/x.pdf", "changes": ["Fixed dates"], "suggestions_not_applied": [],
-           "problems": []}
-    monkeypatch.setenv("FAKE_RESULT", result(res))
+    orig, copy, url = "DAGorig0001", "DAGcopy0002", "https://export.canva.com/x.pdf"
+    copy_run = _stream([("search-designs", {"query": "CV"}, f"[{{'id': '{orig}'}}]"),
+                        ("copy-design", {"design_id": orig}, f'{{"design_id": "{copy}"}}')],
+                       {"source_design_id": orig, "source_design_title": "My CV", "copy_design_id": copy,
+                        "copy_design_url": f"https://www.canva.com/design/{copy}/edit", "problems": []})
+    edit_run = _stream([("read-design", {"design_id": copy, "open_transaction": True}, '{"transaction_id": "t1"}'),
+                        ("edit-design-v2", {"transaction_id": "t1", "finalize": "commit"}, "ok"),
+                        ("export-design", {"design_id": copy, "format": {"type": "pdf"}}, json.dumps({"url": url}))],
+                       {"export_pdf_url": url, "changes": ["Fixed dates"], "suggestions_not_applied": [],
+                        "problems": []})
+    monkeypatch.setenv("FAKE_STREAMS", json.dumps([copy_run, edit_run]))
     got = {}
 
     def fake_download(url, out):
@@ -133,11 +159,30 @@ def test_cv_polish_in_canva(fake_claude, monkeypatch, home, capsys):
     from jobagent import cli_cv
     monkeypatch.setattr(cli_cv, "_download", fake_download)
     cli.main(["--home", str(home), "cv", "polish", "--prompt", "keep it one page"])
-    call = fake_claude()[-1]
-    assert any(x.startswith("mcp__canva__") for x in call["args"])
-    assert "NEVER modify the original" in call["stdin"] and "keep it one page" in call["stdin"]
-    assert got["url"] == "https://export.canva.com/x.pdf"
+    first, second = [c for c in fake_claude() if c["args"][:1] == ["-p"]][-2:]
+    allowed = lambda c: c["args"][c["args"].index("--allowedTools") + 1].split(",")  # noqa: E731
+    assert "mcp__canva__copy-design" in allowed(first) and "mcp__canva__export-design" not in allowed(first)
+    assert "mcp__canva__export-design" in allowed(second) and "mcp__canva__search-designs" not in allowed(second)
+    assert "--settings" not in first["args"]
+    hook = json.loads(second["args"][second["args"].index("--settings") + 1])["hooks"]["PreToolUse"][0]
+    assert hook["hooks"][0]["command"].endswith(f"jobagent.canva_guard {copy}")
+    assert copy in second["stdin"] and orig not in second["stdin"] and "keep it one page" in second["stdin"]
+    assert got["url"] == url
     assert "Fixed dates" in capsys.readouterr().out
+
+
+def test_cv_flow_stops_when_the_edit_run_left_the_copy(fake_claude, monkeypatch, home, capsys):
+    from jobagent import cli, cli_cv
+    orig, copy, url = "DAGorig0001", "DAGcopy0002", "https://export.canva.com/x.pdf"
+    copy_run = _stream([("copy-design", {"design_id": orig}, f'{{"design_id": "{copy}"}}')],
+                       {"source_design_id": orig, "source_design_title": "My CV", "copy_design_id": copy,
+                        "copy_design_url": "", "problems": []})
+    edit_run = _stream([("export-design", {"design_id": orig, "format": {"type": "pdf"}}, json.dumps({"url": url}))],
+                       {"export_pdf_url": url, "changes": [], "suggestions_not_applied": [], "problems": []})
+    monkeypatch.setenv("FAKE_STREAMS", json.dumps([copy_run, edit_run]))
+    monkeypatch.setattr(cli_cv, "_download", lambda url, out: pytest.fail("must not download"))
+    with pytest.raises(SystemExit, match="Version history"):
+        cli.main(["--home", str(home), "cv", "polish"])
 
 
 def test_dotenv_and_session_markers_are_not_passed_to_claude(fake_claude, monkeypatch):

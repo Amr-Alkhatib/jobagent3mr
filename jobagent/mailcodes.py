@@ -18,7 +18,7 @@ from html.parser import HTMLParser
 
 from . import mailbox
 from .config import secret
-from .textutil import host_of, on_domain, web_url
+from .textutil import host_of, on_domain, registrable_domain, web_url
 
 log = logging.getLogger("jobagent.mailcodes")
 
@@ -45,10 +45,24 @@ SHARED_PLATFORMS = (
 )
 
 
+# Platforms that email from another domain than the one their portal runs on. Only these pairs
+# count; "acme.xyz" never stands in for "acme.de".
+PLATFORM_MAIL = {
+    "myworkdayjobs.com": ("myworkday.com", "workday.com"),
+    "workday.com": ("myworkday.com",),
+    "myworkday.com": ("workday.com",),
+    "successfactors.eu": ("successfactors.com",),
+    "successfactors.com": ("successfactors.eu",),
+    "personio.de": ("personio.com",),
+    "personio.com": ("personio.de",),
+    "softgarden.io": ("softgarden.de",),
+    "softgarden.de": ("softgarden.io",),
+}
+
+
 def base_domain(host_or_url: str) -> str:
-    host = host_of(host_or_url) if "//" in host_or_url else host_or_url.lower().split(":")[0].rstrip(".")
-    parts = host.split(".")
-    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+    """The registered domain, by the Public Suffix List: 'careers.acme.co.uk' -> 'acme.co.uk'."""
+    return registrable_domain(host_or_url)
 
 
 def _portal_host(portal: str) -> str:
@@ -68,18 +82,55 @@ def link_allowed(link: str, portal: str) -> bool:
     return on_domain(host, base)
 
 
-def sender_matches(from_header: str, portal: str) -> bool:
-    """The email comes from the portal's domain, or the same platform on another country domain
-    (portal on successfactors.eu, mail from successfactors.com). Anyone else is ignored."""
-    addr = parseaddr(from_header or "")[1].lower()
-    sender = addr.rpartition("@")[2].rstrip(".")
-    if not sender or "@" not in addr:
-        return False
-    base = base_domain(_portal_host(portal))
-    if on_domain(sender, base):
+_AUTH_PART = re.compile(r"\b(dkim|spf|dmarc)\s*=\s*(\w+)", re.I)
+_AUTH_DOMAIN = re.compile(r"\b(?:header\.d|header\.i|smtp\.mailfrom|header\.from)\s*=\s*[^\s;@]*@?([^\s;]+)", re.I)
+
+
+def sender_verified(auth_results: list[str] | None, domain: str) -> bool | None:
+    """What your mail server found when the mail arrived (its Authentication-Results header, the
+    top one, which it adds itself): True when DMARC passed, or DKIM or SPF passed for `domain`;
+    False when DMARC failed or every DKIM/SPF check failed; None when it says nothing."""
+    if not auth_results:
+        return None
+    header = str(auth_results[0])
+    passed, failed, seen = False, False, False
+    for part in header.split(";"):
+        m = _AUTH_PART.search(part)
+        if not m:
+            continue
+        method, result = m.group(1).lower(), m.group(2).lower()
+        where = _AUTH_DOMAIN.search(part)
+        aligned = bool(where) and registrable_domain(where.group(1)) == domain
+        if method == "dmarc":
+            if result == "pass":
+                return True
+            if result == "fail":
+                return False
+            continue
+        seen = True
+        if result == "pass" and aligned:
+            passed = True
+        elif result in ("fail", "softfail", "permerror"):
+            failed = True
+    if passed:
         return True
-    labels = sender.split(".")
-    return len(labels) >= 2 and labels[-2] == base.split(".")[0]
+    if seen and failed:
+        return False
+    return None
+
+
+def sender_matches(from_header: str, portal: str, auth_results: list[str] | None = None) -> bool:
+    """The email comes from the portal's own registered domain, or from the domain its platform
+    mails from (Workday portals on myworkdayjobs.com mail from myworkday.com). When your mail server
+    checked the sender (DKIM/SPF/DMARC) and the check failed, the mail is ignored too."""
+    addr = parseaddr(from_header or "")[1].lower()
+    sender = registrable_domain(addr.rpartition("@")[2]) if "@" in addr else ""
+    base = base_domain(_portal_host(portal))
+    if not sender or not base:
+        return False
+    if sender != base and sender not in PLATFORM_MAIL.get(base, ()):
+        return False
+    return sender_verified(auth_results, sender) is not False
 
 
 class _Links(HTMLParser):
@@ -154,7 +205,8 @@ def from_imap(portal_domain: str, since: datetime, timeout: int = 180, poll: int
                         continue
                     if sent < since - timedelta(minutes=2):
                         continue
-                    if not sender_matches(msg.get("From") or "", portal_domain):
+                    if not sender_matches(msg.get("From") or "", portal_domain,
+                                          msg.get_all("Authentication-Results") or []):
                         continue  # only mail from the portal itself, never from anyone else
                     subject = str(email.header.make_header(email.header.decode_header(msg.get("Subject") or "")))
                     text, html = _bodies(msg)
@@ -189,8 +241,10 @@ def from_webmail(context, portal_domain: str, timeout: int = 180) -> dict | None
             pw_field.press("Enter")
         elif pw_field.count():
             print("Sign in to mail.tum.de in the browser window; the agent waits.")
-        want = re.compile(r"(?<![a-z0-9])" + re.escape(base_domain(_portal_host(portal_domain)).split(".")[0])
-                          + r"(?![a-z0-9])")
+        name = base_domain(_portal_host(portal_domain)).split(".")[0]
+        if not name:
+            return None
+        want = re.compile(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])")
         deadline = time.time() + timeout
         while time.time() < deadline:
             page.wait_for_timeout(5000)

@@ -45,6 +45,9 @@ ACTIONS: dict[str, tuple[list[str], bool, bool]] = {
     "apply": (["apply", "{id}", "--approve"], True, False),
     "open": (["apply", "{id}", "--open", "--approve"], True, False),
     "assist": (["apply", "{id}", "--assist", "--approve"], True, True),
+    # Only offered when applying.auto_submit is on (cmd_apply checks it again)
+    "submit": (["apply", "{id}", "--submit"], True, True),
+    "send": (["apply", "{id}", "--send"], True, False),
     "tailor": (["cv", "tailor", "{id}"], True, True),
     "applied": (["mark", "{id}", "applied"], True, False),
     "mark": (["mark", "{id}", "{status}"], True, False),
@@ -183,7 +186,8 @@ class _Handler(BaseHTTPRequestHandler):
             if not ID.match(job_id):
                 return self._send(400, b"Bad job id", "text/plain")
             try:
-                html = render_card(self.server._store(), self.server.settings.data_dir, job_id)
+                html = render_card(self.server._store(), self.server.settings.data_dir, job_id,
+                                   auto=self.server.auto_submit)
             except SystemExit:
                 html = ""
             return self._send(200 if html else 404, html.encode("utf-8"), "text/html; charset=utf-8")
@@ -249,8 +253,13 @@ class DigestServer(ThreadingHTTPServer):
     def _store(self) -> Store:
         return Store(self.settings.db_path)
 
+    @property
+    def auto_submit(self) -> bool:
+        """"Apply for me" / "Send email" buttons only when applying.auto_submit is on in config.yaml."""
+        return bool((self.settings.section("applying", default={}) or {}).get("auto_submit", False))
+
     def page(self) -> str:
-        return render_digest(self._store(), self.settings.data_dir, None, token=self.token)
+        return render_digest(self._store(), self.settings.data_dir, None, token=self.token, auto=self.auto_submit)
 
     def status_of(self, job_id: str) -> str:
         if not ID.match(job_id or ""):

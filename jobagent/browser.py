@@ -4,12 +4,17 @@ What it does, in a visible browser window you can watch and take over at any tim
 - logs in with an account saved in your OS credential store, or (after you confirm in
   the terminal) creates a new account with a generated password that is saved first;
 - fetches the sign-up verification code/link from your TUM mailbox;
-- fills every form field it can match from profile.yaml and uploads your CV and letter.
+- fills every form field it can match from profile.yaml and uploads your CV and letter,
+  using what it knows about common career sites (sites.py);
+- keeps a screenshot of every page it filled, next to the job's letter.
 
 What it never does:
-- click a button that submits or sends an application (hard-coded guard below);
-- tick terms/consent/privacy boxes, solve CAPTCHAs, or touch LinkedIn/Indeed/StepStone/XING;
-- open a verification link that is not on the portal's own domain;
+- in "fill" mode (Open and fill form): click a button that submits or sends an application;
+  sending is done only by autoapply.py, after you pressed "Apply for me" and switched
+  `applying.auto_submit` on;
+- tick or solve a CAPTCHA, pay for anything, or touch LinkedIn/Indeed/StepStone/XING;
+- type into hidden "robots only" fields, or replace a file that is already attached;
+- open a verification link that is not on the portal's own site;
 - listen on a network port or accept commands from anywhere but your own terminal.
 """
 from __future__ import annotations
@@ -119,7 +124,16 @@ FIELD_PATTERNS: list[tuple[str, str]] = [
     ("full_name", r"\bname\b|full.?name|vollständiger name"),
 ]
 # Never typed, even if profile.yaml has a value under this name
-NEVER_TYPED = {"referral", "nationality", "birth_place", "job_title", "academic_title", "region"}
+NEVER_TYPED = {"referral", "nationality", "birth_place", "job_title", "academic_title", "region", "other_name"}
+# A name field about someone or something else: "Company name", "Name of previous employer",
+# "Ansprechpartner Vorname". Your own name never goes there.
+OTHER_PARTY = re.compile(
+    r"compan|firma|firmen|unternehmen|employer|arbeitgeber|organi[sz]ation|betrieb|reference|referenz|"
+    r"contact.?person|ansprechpartner|supervisor|vorgesetzt|manager|recruiter|emergency|notfall|parent|eltern|"
+    r"mother|father|mutter|vater|kontoinhaber|account.?holder|spouse|ehepartner|guardian|erziehungsberechtigt|"
+    r"school|schule|universit|hochschule|institution|project|projekt|product|produkt|team|referee"
+)
+_NAME_KEYS = {"first_name", "last_name", "full_name"}
 
 FILE_PATTERNS = [
     ("enrollment_file", r"immatrikul|immatrikulations|studienbescheinigung|enrol+ment|certificate of enrol|student status|studierendenstatus|einschreibung"),
@@ -128,13 +142,33 @@ FILE_PATTERNS = [
 ]
 
 
+# Traps for bots ("leave this empty") and helper uploads that would overwrite what was typed
+HONEYPOT = re.compile(r"robots?\s+only|leave\s+(this|it)?\s*(field\s+)?(blank|empty)|honeypot|nicht\s+ausfüllen|"
+                      r"beecatcher|do\s+not\s+fill", re.I)
+AUTOFILL_FILE = re.compile(r"autofill|auto-fill|automatisch\s+ausfüllen|parse\s+(my\s+)?(resume|cv)|"
+                           r"apply\s+with\s+(resume|cv)|mit\s+lebenslauf\s+ausfüllen", re.I)
+
+
 def match_field(desc: dict) -> str | None:
     """Map one form element's description to a profile field key (or None)."""
+    key = _match_field(desc)
+    if key in _NAME_KEYS:
+        text = " ".join(str(desc.get(k) or "") for k in ("label", "name", "id", "placeholder", "aria")).lower()
+        if OTHER_PARTY.search(text):
+            return "other_name"
+    return key
+
+
+def _match_field(desc: dict) -> str | None:
     ftype = (desc.get("type") or "").lower()
     if ftype in ("hidden", "submit", "button", "image", "reset", "checkbox", "radio"):
         return None
     text = " ".join(str(desc.get(k) or "") for k in ("label", "name", "id", "placeholder", "aria")).lower()
+    if HONEYPOT.search(text):
+        return None
     if ftype == "file":
+        if AUTOFILL_FILE.search(text):
+            return None
         for key, pat in FILE_PATTERNS:
             if re.search(pat, text):
                 return key
@@ -242,12 +276,48 @@ def _frames(page):
     return [page.main_frame, *[f for f in page.frames if f != page.main_frame]]
 
 
-def fill_page(page, values: dict[str, str], files: dict[str, Path], uploaded: set | None = None) -> list[str]:
+def _site_cv(page, site, files: dict[str, Path], uploaded: set) -> str:
+    """Puts the CV where this career site really takes it (some hide the input behind a button)."""
+    cv = files.get("cv_file")
+    if not site or not cv or not cv.exists() or ("site-cv", page.url.split("?")[0]) in uploaded:
+        return ""
+    if site.cv_input:
+        loc = page.locator(site.cv_input).first
+        try:
+            if loc.count() and not loc.evaluate("e => e.files && e.files.length > 0"):
+                loc.set_input_files(str(cv))
+                uploaded.add(("site-cv", page.url.split("?")[0]))
+                return f"CV ({site.name}) -> {cv.name}"
+        except Exception as exc:
+            log.info("%s CV input refused the file: %s", site.name, exc)
+    if site.cv_button:
+        btn = page.locator(site.cv_button).first
+        try:
+            if btn.count() and btn.is_visible():
+                with page.expect_file_chooser(timeout=5000) as chooser:
+                    btn.click()
+                chooser.value.set_files(str(cv))
+                uploaded.add(("site-cv", page.url.split("?")[0]))
+                return f"CV ({site.name} upload button) -> {cv.name}"
+        except Exception as exc:
+            log.info("%s CV button did not take the file: %s", site.name, exc)
+    return ""
+
+
+def fill_page(page, values: dict[str, str], files: dict[str, Path], uploaded: set | None = None,
+              site=None) -> list[str]:
     """Fill empty fields we can match. Returns a list of 'label -> key' lines.
     `uploaded` remembers file fields already filled in this session, so pressing Enter again never
-    replaces a file (yours or ours)."""
+    replaces a file (yours or ours). `site` (sites.py) says where this career site takes the CV."""
     filled = []
     uploaded = set() if uploaded is None else uploaded
+    if site is None:
+        from .sites import for_url
+        site = for_url(page.url)
+    note = _site_cv(page, site, files, uploaded)
+    if note:
+        filled.append(note)
+    site_cv_done = ("site-cv", page.url.split("?")[0]) in uploaded
     for frame in _frames(page):
         try:
             descs = frame.evaluate(DESCRIBE_JS)
@@ -262,7 +332,7 @@ def fill_page(page, values: dict[str, str], files: dict[str, Path], uploaded: se
             try:
                 if d["type"] == "file":
                     slot = (urlparse(page.url).path, d["name"] or d["id"] or label, key)
-                    if d.get("files") or slot in uploaded:
+                    if d.get("files") or slot in uploaded or (key == "cv_file" and site_cv_done):
                         continue  # a file is already there: never replace it
                     path = files.get(key) or (files.get("cv_file") if key == "cover_letter_file" else None)
                     if path and path.exists():
@@ -418,9 +488,12 @@ def handle_auth(page, context, profile: dict, ask=input) -> None:
     elif choice == "c":
         link = _button(page, SIGNUP_CLICK) or page.get_by_role("link", name=SIGNUP_CLICK).first
         if link and link.count():
-            link.click()
-            page.wait_for_load_state("domcontentloaded")
-            page.wait_for_timeout(1500)
+            try:
+                safe_click(link, SIGNUP_CLICK)  # same guard as every other click: "Registrieren und bewerben" is yours
+                page.wait_for_load_state("domcontentloaded")
+                page.wait_for_timeout(1500)
+            except ClickRefused as exc:
+                ask(f"{exc} Open the sign-up form yourself, then press Enter here... ")
         signup(page, context, domain, profile, ask)
 
 
@@ -435,9 +508,12 @@ def browser_context(playwright, profile_dir: Path, channel: str = "msedge"):
     return playwright.chromium.launch_persistent_context(str(profile_dir), **kwargs)
 
 
-def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bool = False) -> None:
+def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bool = False,
+           values_extra: dict[str, str] | None = None, shots: Path | None = None, submit: bool = False):
     """Opens `url` in the agent's browser and fills the application form there. With wait_first, it
-    waits until you have clicked your way to the form (from a job ad or a search) before filling."""
+    waits until you have clicked your way to the form (from a job ad or a search) before filling.
+    Screenshots of each filled page go to `shots`. With submit (Apply for me), autoapply.py fills
+    and sends the form and the result is returned."""
     if is_board_link(url):
         raise RuntimeError("The browser assistant does not automate LinkedIn, Indeed, StepStone or XING.")
     try:
@@ -451,6 +527,7 @@ def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bo
 
     channel = settings.section("browser", "channel", default="msedge")
     values = form_values(settings.profile)
+    values.update({k: v for k, v in (values_extra or {}).items() if v and "TODO" not in v})
     uploaded: set = set()   # file fields filled in this session: never replaced on the next Enter
     with sync_playwright() as p:
         context = browser_context(p, settings.data_dir / "browser-profile", channel)
@@ -458,12 +535,22 @@ def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bo
         page.goto(url, wait_until="domcontentloaded")
         page.wait_for_timeout(1500)
         if wait_first:
-            cmd = ask("When the company's application form is open in that window, press [Enter] to fill it "
-                      "([q] to finish): ").strip().lower()
+            cmd = ask("When the company's application form is open in that window, press [Enter] to "
+                      f"{'fill and send' if submit else 'fill'} it ([q] to finish): ").strip().lower()
             if cmd == "q":
                 context.close()
-                return
+                return None
             page = context.pages[-1] if context.pages else page
+        if submit:
+            from . import autoapply
+            try:
+                result = autoapply.run(page, context, settings, files, values, shots, ask)
+                if result.status != "submitted":
+                    ask(f"{result.detail} The window stays open so you can check it; press [Enter] to close it... ")
+            finally:
+                context.close()
+            return result
+        from .autoapply import shoot
         while True:
             if is_board_link(page.url):
                 print("That page is on LinkedIn, Indeed, StepStone or XING: the agent never fills forms there. "
@@ -473,13 +560,17 @@ def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bo
                     handle_auth(page, context, settings.profile, ask)
                     filled = fill_page(page, values, files, uploaded)
                     print(f"Filled {len(filled)} field(s):" + "".join(f"\n  {f}" for f in filled))
+                    shot = shoot(page, shots, "filled")
+                    if shot:
+                        print(f"Screenshot of the filled page: {shot}")
                 except ClickRefused as exc:
                     print(exc)
             print("Check every field and fix anything wrong. Consent boxes, CAPTCHAs and the final "
-                  "submit are yours. The agent never submits.")
+                  "submit are yours in this mode (\"Apply for me\" sends it for you).")
             cmd = ask("[Enter] fill again (e.g. after you clicked Next)  [q] finish: ").strip().lower()
             if cmd == "q":
                 break
             if context.pages:
                 page = context.pages[-1]
         context.close()
+        return None

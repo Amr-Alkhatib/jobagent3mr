@@ -12,10 +12,10 @@ from .models import Job
 # Status flow:
 #   new -> filtered_out
 #   new -> scored -> drafted -> approved -> draft_saved/opened -> applied
-#        -> interview / rejected / offer / withdrawn ; skipped at review
+#        -> interview / rejected / offer / withdrawn ; skipped at review ; closed (posting gone)
 STATUSES = [
     "new", "filtered_out", "scored", "drafted", "approved", "skipped",
-    "draft_saved", "opened", "applied", "interview", "offer", "rejected", "withdrawn",
+    "draft_saved", "opened", "applied", "interview", "offer", "rejected", "withdrawn", "closed",
 ]
 
 SCHEMA = """

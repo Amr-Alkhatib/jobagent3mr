@@ -93,7 +93,12 @@ def cmd_cv(s, args):
 
     if use_canva:
         job = row_to_job(row) if row else None
-        res = _drafter(s).canva_cv(args.action, design, args.prompt or "", job)
+        from .canva_guard import CanvaSafetyError
+        try:
+            res = _drafter(s).canva_cv(args.action, design, args.prompt or "", job,
+                                       label=row["key"][:8] if row else "")
+        except CanvaSafetyError as exc:
+            raise SystemExit(str(exc)) from exc
         target = (s.data_dir / "applications" / row["key"] / "CV_tailored.pdf" if row
                   else out_dir / f"CV_polished_{date.today().isoformat()}.pdf")
         pdf = _download(res.get("export_pdf_url", ""), target)
