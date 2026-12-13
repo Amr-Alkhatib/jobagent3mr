@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import apply as applying
 from .cli_common import _job, _letter_files, _store
+from .cli_apply import cmd_apply
 from .cli_cv import cmd_canva, cmd_cv
 from .cli_setup import cmd_doctor, cmd_login, cmd_secrets
 from .config import load_settings
@@ -29,6 +30,7 @@ def cmd_run(s, args):
     kept, dropped = filter_and_score(s, store, summary)
     print(f"Collected {len(jobs)} postings, {new} new after dedupe; {kept} passed the filters, {dropped} filtered out.")
     _print_summary(summary)
+    _check_open(s, store)
     from .server import can_serve, serve
 
     if not args.no_open and can_serve():
@@ -43,13 +45,24 @@ def cmd_run(s, args):
     cmd_digest(s, args)
 
 
+def _check_open(s, store) -> None:
+    """Drops postings that have clearly closed (one quick request each, Lever/Greenhouse/Workday/...)."""
+    cfg = s.section("closed_check", default={}) or {}
+    if not cfg.get("enabled", True):
+        return
+    from . import liveness
+    checked, closed = liveness.sweep(store, s.data_dir, limit=int(cfg.get("max_per_run", 150)))
+    if checked:
+        print(f"Checked {checked} postings on career sites: {closed} have closed and were removed from the digest.")
+
+
 def cmd_collect(s, args):
     store = _store(s)
     jobs = collect_all(s)
     print(f"Collected {len(jobs)} postings, {store_jobs(store, jobs)} new.")
 
 # Commands that live in their own modules; main() finds every cmd_* by name
-__all__ = ["main", "cmd_canva", "cmd_cv", "cmd_doctor", "cmd_login", "cmd_secrets"]
+__all__ = ["main", "cmd_apply", "cmd_canva", "cmd_cv", "cmd_doctor", "cmd_login", "cmd_secrets"]
 
 
 def _print_summary(summary: Counter) -> None:
@@ -177,68 +190,6 @@ def cmd_edit(s, args):
     print(f"Editing {path}. Your saved version is what gets used when you apply.")
 
 
-def cmd_apply(s, args):
-    store = _store(s)
-    r = _job(store, args.id)
-    if r["status"] not in ("approved", "opened", "draft_saved"):
-        if args.approve and r["status"] in ("scored", "drafted"):
-            # Pressing an apply button on the page is your approval
-            store.set_status(r["key"], "approved", "approved by you (apply button)")
-        else:
-            raise SystemExit(f"Approve it first after reviewing: jobagent approve {r['key'][:8]}")
-    from .referral import is_referral_flag
-    for flag in r.get("flags") or []:
-        if is_referral_flag(flag):
-            print(f"Reminder: {flag}.")
-    draft = r.get("draft") or {}
-    text, letter_pdf = _letter_files(s, r)
-    cv = s.root / s.section("apply", "cv_pdf", default="cv/CV.pdf")
-    tailored = s.data_dir / "applications" / r["key"] / "CV_tailored.pdf"
-    cv_to_send = tailored if tailored.exists() else cv
-
-    enrollment = s.root / s.section("apply", "enrollment_pdf", default="cv/Enrollment_Certificate.pdf")
-
-    if r.get("apply_email") and not (args.open or args.assist):
-        subject = draft.get("subject") or f"Bewerbung: {r['title']}"
-        files = [cv_to_send] + ([letter_pdf] if letter_pdf else [])
-        if enrollment.exists() and applying.wants_enrollment(r.get("description") or ""):
-            files.append(enrollment)  # only when the ad asks for it
-        msg = applying.build_email(s.profile, r, text, subject, files)
-        folder = applying.save_draft(msg)
-        store.set_status(r["key"], "draft_saved", f"email draft to {r['apply_email']} in {folder}")
-        print(f"Saved an email draft to {r['apply_email']} in '{folder}' with your CV and letter attached.\n"
-              f"Open your mail app, check it and press send yourself. Then: jobagent mark {r['key'][:8]} applied")
-        return
-
-    if args.assist:
-        from .browser import assist
-
-        target, kind = applying.apply_target(r)
-        files = {"cv_file": cv_to_send}
-        if letter_pdf:
-            files["cover_letter_file"] = letter_pdf
-        if enrollment.exists():
-            files["enrollment_file"] = enrollment  # uploaded only into a field that asks for it
-        if kind == "search":
-            print(f"This job is only known from {r['url'].split('/')[2] if '//' in r['url'] else 'a job board'}, "
-                  "where the agent never fills forms.\nThe agent's browser opens a web search for it instead: "
-                  f"click {r.get('company') or 'the company'}'s own job ad and its Apply button.")
-        elif kind == "ad":
-            print("The agent's browser opens the job ad: click through to the company's application form.")
-        else:
-            print("The agent's browser opens the company's job page. If it shows the ad, click Apply; "
-                  "then press Enter here to fill the next page.")
-        assist(target, s, files, wait_first=kind != "company")
-    else:
-        try:
-            applying.open_link(r["url"])
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        print(f"Your letter (PDF + text) and screening answers are in {letter_path(s.data_dir, r['key']).parent}")
-    store.set_status(r["key"], "opened", "application page opened")
-    print(f"After you submit it yourself: jobagent mark {r['key'][:8]} applied")
-
-
 def cmd_letter(s, args):
     r = _job(_store(s), args.id)
     _, pdf = _letter_files(s, r)
@@ -326,10 +277,14 @@ def main(argv: list[str] | None = None) -> None:
     sp = sub.add_parser("skip", help="Skip a job")
     sp.add_argument("id")
     sp.add_argument("--note")
-    sp = sub.add_parser("apply", help="Save email draft, or open the page (never submits)")
+    sp = sub.add_parser("apply", help="Save an email draft, fill the form, or (with auto_submit on) send it")
     sp.add_argument("id")
     sp.add_argument("--assist", "--prefill", dest="assist", action="store_true",
                     help="Browser assistant: log in/sign up and fill the portal form (you submit)")
+    sp.add_argument("--submit", action="store_true",
+                    help="Apply for me: fill the portal form and send it (needs applying.auto_submit: true)")
+    sp.add_argument("--send", action="store_true",
+                    help="Send the email application now (needs applying.auto_submit: true)")
     sp.add_argument("--open", action="store_true", help="Open the link even if there is an email address")
     sp.add_argument("--approve", action="store_true", help="Approve it now if you have not yet (the page's apply buttons do this)")
     sp = sub.add_parser("mark", help="Record what happened")

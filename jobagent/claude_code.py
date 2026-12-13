@@ -7,7 +7,9 @@ is stored by this tool.
 Every call runs `claude -p` with:
 - no built-in tools (`--tools ""`): Claude cannot read files or run commands;
 - `--permission-mode dontAsk`: anything not explicitly allowed is denied;
-- only the listed Canva tools (CANVA_TOOLS) when the caller asks for Canva, all MCP tools denied otherwise;
+- only the listed Canva tools when the caller asks for Canva, all MCP tools denied otherwise;
+- for the CV in Canva, two separate runs (see llm.Drafter.canva_cv): one copies your design and never
+  sees a job ad, the other edits only that copy, with a hook that blocks any other design;
 - `--no-session-persistence`, and the content passed on stdin (not on the command line).
 """
 from __future__ import annotations
@@ -23,15 +25,34 @@ from urllib.parse import urlsplit
 
 CANVA_NAME = "canva"
 CANVA_URL = "https://mcp.canva.com/mcp"
-# The only Canva tools the CV flow may use: find, read, copy, edit and export a design. Nothing that
-# fetches from a URL, uploads, shares, publishes, comments or deletes (the job ad Claude reads is
-# written by strangers, so it must not be able to reach anything else).
-CANVA_TOOLS = ("search-designs", "resolve-shortlink", "read-design", "copy-design", "edit-design-v2",
-               "get-export-formats", "export-design", "help")
+# The CV flow never gets a Canva tool that fetches from a URL, uploads, shares, publishes, comments,
+# moves or deletes. It runs twice, with different tools:
+# 1. the copy run finds your CV design and copies it. It never sees a job ad.
+CANVA_COPY_TOOLS = ("search-designs", "resolve-shortlink", "copy-design", "help")
+# 2. the edit run reads, edits and exports the copy. It sees the job ad (written by strangers), but it
+#    has no way to find any other design (no search), and is never told your original's ID.
+CANVA_EDIT_TOOLS = ("read-design", "edit-design-v2", "get-export-formats", "export-design", "help")
+CANVA_TOOLS = CANVA_COPY_TOOLS + tuple(t for t in CANVA_EDIT_TOOLS if t not in CANVA_COPY_TOOLS)
+DESIGN_ID = re.compile(r"^D[A-Za-z0-9_-]{10}$")
 
 
-def canva_allowed_tools() -> str:
-    return ",".join(f"mcp__{CANVA_NAME}__{name}" for name in CANVA_TOOLS)
+def canva_allowed_tools(names: tuple[str, ...] = CANVA_TOOLS) -> str:
+    return ",".join(f"mcp__{CANVA_NAME}__{name}" for name in names)
+
+
+def guard_settings(design_id: str) -> str:
+    """Claude Code settings for the edit run: before every Canva call, `python -m jobagent.canva_guard`
+    checks it, and a call that names any design but `design_id` is blocked (exit code 2)."""
+    import sys
+
+    if not DESIGN_ID.match(design_id or ""):
+        raise ClaudeCodeError(f"Not a Canva design ID: {design_id!r}")
+    python = Path(sys.executable).as_posix()
+    python = f'"{python}"' if " " in python else python
+    command = f"{python} -m jobagent.canva_guard {design_id}"
+    return json.dumps({"hooks": {"PreToolUse": [
+        {"matcher": f"mcp__{CANVA_NAME}__.*", "hooks": [{"type": "command", "command": command, "timeout": 30}]},
+    ]}})
 
 
 class ClaudeCodeError(RuntimeError):
@@ -187,38 +208,105 @@ def connect_canva() -> str:
     return state
 
 
-def ask(prompt: str, content: str, schema: dict, *, canva: bool = False, model: str = "opus",
-        system: str = "", max_turns: int = 40, timeout: int = 900) -> dict:
-    """One headless Claude Code run that must return JSON matching `schema`."""
+def _args(prompt: str, schema: dict, model: str, system: str, max_turns: int, tools: tuple[str, ...] | None,
+          stream: bool = False, settings: str = "") -> list[str]:
     args = [
         "-p", prompt,
-        "--output-format", "json",
+        "--output-format", "stream-json" if stream else "json",
         "--json-schema", json.dumps(schema),
         "--model", model,
         "--tools", "",
         "--permission-mode", "dontAsk",
         "--no-session-persistence",
-        "--max-turns", str(max_turns if canva else 3),
+        "--max-turns", str(max_turns if tools else 3),
     ]
-    if canva:
-        args += ["--allowedTools", canva_allowed_tools()]
+    if stream:
+        args += ["--verbose"]   # stream-json in print mode needs it; it lists every tool call
+    if tools:
+        args += ["--allowedTools", canva_allowed_tools(tools)]
     else:
         args += ["--disallowedTools", "mcp__*"]
+    if settings:
+        args += ["--settings", settings]
     if system:
         args += ["--append-system-prompt", system]
-    try:
-        res = _run(args, input=content, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        raise ClaudeCodeError("Claude took too long; try again") from exc
-    try:
-        result = json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        _raise_if_offline(res.stderr or res.stdout)
-        raise ClaudeCodeError(f"Claude Code failed: {(res.stderr or res.stdout).strip()[:500]}") from exc
+    return args
+
+
+def _final(result: dict | None, raw: str) -> dict:
+    if result is None:
+        _raise_if_offline(raw)
+        raise ClaudeCodeError(f"Claude Code failed: {raw.strip()[:500]}")
     if result.get("is_error") or not result.get("structured_output"):
         _raise_if_offline(str(result.get("result")))
         raise ClaudeCodeError(f"Claude did not return a result ({result.get('subtype')}): {str(result.get('result'))[:300]}")
     return result["structured_output"]
+
+
+def _call(args: list[str], content: str, timeout: int) -> subprocess.CompletedProcess:
+    try:
+        return _run(args, input=content, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise ClaudeCodeError("Claude took too long; try again") from exc
+
+
+def ask(prompt: str, content: str, schema: dict, *, canva: bool = False, model: str = "opus",
+        system: str = "", max_turns: int = 40, timeout: int = 900) -> dict:
+    """One headless Claude Code run that must return JSON matching `schema`."""
+    res = _call(_args(prompt, schema, model, system, max_turns, CANVA_TOOLS if canva else None), content, timeout)
+    try:
+        result = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        result = None
+    return _final(result, res.stderr or res.stdout)
+
+
+def parse_stream(stdout: str) -> tuple[dict | None, list[dict]]:
+    """A stream-json transcript -> (the final result, every tool call Claude made, in order, each
+    {name, input, result, is_error}). The calls are what really ran, not what Claude says it did."""
+    final, calls, by_id = None, [], {}
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        if kind == "result":
+            final = event
+            continue
+        if kind not in ("assistant", "user"):
+            continue
+        for block in (event.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if kind == "assistant" and block.get("type") == "tool_use":
+                call = {"name": str(block.get("name") or ""), "input": block.get("input") or {},
+                        "result": "", "is_error": False}
+                calls.append(call)
+                by_id[block.get("id")] = call
+            elif kind == "user" and block.get("type") == "tool_result" and block.get("tool_use_id") in by_id:
+                body = block.get("content")
+                text = body if isinstance(body, str) else " ".join(
+                    str(x.get("text") or "") for x in body or [] if isinstance(x, dict))
+                call = by_id[block.get("tool_use_id")]
+                call["result"] += text
+                call["is_error"] = call["is_error"] or bool(block.get("is_error"))
+    return final, calls
+
+
+def ask_traced(prompt: str, content: str, schema: dict, *, tools: tuple[str, ...], guard_design: str = "",
+               model: str = "opus", system: str = "", max_turns: int = 40,
+               timeout: int = 900) -> tuple[dict, list[dict]]:
+    """Like ask(), with only `tools` allowed, and returns the tool calls that really ran. With
+    `guard_design`, a hook blocks every Canva call that names another design."""
+    settings = guard_settings(guard_design) if guard_design else ""
+    res = _call(_args(prompt, schema, model, system, max_turns, tools, stream=True, settings=settings),
+                content, timeout)
+    final, calls = parse_stream(res.stdout)
+    return _final(final, res.stderr or res.stdout), calls
 
 
 def _raise_if_offline(text: str) -> None:

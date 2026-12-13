@@ -54,7 +54,10 @@ ACTION_SCRIPT = """
 const TOKEN = %s;
 const log = document.getElementById('log');
 function show(text){ log.style.display='block'; log.textContent=''; const x=document.createElement('span'); x.className='x'; x.textContent='✕'; x.onclick=()=>{log.style.display='none'}; log.appendChild(x); log.appendChild(document.createTextNode(text)); }
+const SENDS = {submit: 'Send this application for you? The agent fills the form and submits it. At a captcha it waits for you to tick it.',
+               send: 'Send this application email now?'};
 async function act(action, id, extra){
+  if (SENDS[action] && !confirm(SENDS[action])) return;
   const btns = document.querySelectorAll('button'); btns.forEach(b=>b.disabled=true);
   show('Running ' + action + (id ? ' ' + id : '') + ' ...');
   try{
@@ -121,13 +124,26 @@ def write_letter_files(data_dir: Path, row: dict) -> Path | None:
     return path
 
 
-def _apply_buttons(row: dict) -> tuple[list[tuple[str, str, str]], str]:
-    """(label, action, tooltip) for each way to apply to this job, best first, and a one-line hint."""
+def _apply_buttons(row: dict, auto: bool = False) -> tuple[list[tuple[str, str, str]], str]:
+    """(label, action, tooltip) for each way to apply to this job, best first, and a one-line hint.
+    With auto (applying.auto_submit), "Apply for me" / "Send email" come first."""
     from .apply import apply_target
 
     _, kind = apply_target(row)
     board = host_of(web_url(row.get("url") or "")).removeprefix("www.") or "the job board"
     out = []
+    if auto and row.get("apply_email"):
+        out.append(("Send email", "send",
+                    f"Sends your application to {row['apply_email']} with your CV and letter now, "
+                    "keeps a copy in Sent and marks it applied."))
+    if auto and kind != "search":
+        out.append(("Apply for me", "submit",
+                    "The agent fills the company's form and sends it. At a captcha, or a required field it cannot "
+                    "fill, it waits for you to do it in its window; screenshots are kept."))
+    if auto and kind == "search":
+        out.append(("Find on company site and apply for me", "submit",
+                    f"Opens a web search for this job on the company's own site (never {board}). Open the "
+                    "company's form, press Enter in the terminal, and the agent fills and sends it."))
     if row.get("apply_email"):
         out.append(("Save email draft", "apply",
                     f"Puts an email to {row['apply_email']} with your CV and letter in your Drafts folder. You send it."))
@@ -144,18 +160,21 @@ def _apply_buttons(row: dict) -> tuple[list[tuple[str, str, str]], str]:
         hint = "<b>Open and fill form</b>: the agent fills the company's form, you click submit."
     if row.get("apply_email"):
         hint = "<b>Save email draft</b> is the easiest: the ad gives an email address. Or: " + hint[0].lower() + hint[1:]
+    if auto:
+        hint = ("<b>" + escape(out[0][0]) + "</b> sends the application for you (it waits for you at a captcha or a field it cannot "
+                "fill). " + hint)
     out.append(("Open ad", "open", "Opens the job ad in your normal browser; nothing is filled"))
     return out, hint
 
 
-def _buttons(row: dict) -> str:
+def _buttons(row: dict, auto: bool = False) -> str:
     key = row["key"][:8]
 
     def b(label: str, action: str, cls: str = "", title: str = "") -> str:
         return (f'<button class="{cls}" title="{escape(title)}" onclick="act(\'{action}\',\'{key}\')">'
                 f"{escape(label)}</button>")
 
-    applies, hint = _apply_buttons(row)
+    applies, hint = _apply_buttons(row, auto)
     has_letter = bool(row.get("draft"))
     out = [b(label, action, "main" if i == 0 and has_letter else "", title)
            for i, (label, action, title) in enumerate(applies)]
@@ -175,7 +194,7 @@ def _buttons(row: dict) -> str:
     return f'<p class="meta how">How to apply: {hint}</p><div class="actions">{"".join(out)}</div>'
 
 
-def _card(row: dict, data_dir: Path, interactive: bool = False) -> str:
+def _card(row: dict, data_dir: Path, interactive: bool = False, auto: bool = False) -> str:
     key = row["key"][:8]
     draft = row.get("draft") or {}
     all_flags = row.get("flags") or []
@@ -217,7 +236,7 @@ def _card(row: dict, data_dir: Path, interactive: bool = False) -> str:
         if draft.get("missing_info"):
             parts.append(f"<p><b>Fill in before sending:</b> {escape('; '.join(draft['missing_info']))}</p>")
     if interactive:
-        parts.append(f"<p>{link_html}</p>{_buttons(row)}</div>")
+        parts.append(f"<p>{link_html}</p>{_buttons(row, auto)}</div>")
         return "".join(parts)
     applies, _ = _apply_buttons(row)
     cmds = {"apply": "jobagent apply {k}", "assist": "jobagent apply {k} --assist", "open": "jobagent apply {k} --open"}
@@ -227,16 +246,17 @@ def _card(row: dict, data_dir: Path, interactive: bool = False) -> str:
     return "".join(parts)
 
 
-def render_card(store: Store, data_dir: Path, key: str) -> str:
+def render_card(store: Store, data_dir: Path, key: str, auto: bool = False) -> str:
     """One interactive card, e.g. to show a letter that was just written without reloading the page."""
     row = store.get(key)
     if not row:
         return ""
     write_letter_files(data_dir, row)
-    return _card(row, data_dir, interactive=True)
+    return _card(row, data_dir, interactive=True, auto=auto)
 
 
-def render_digest(store: Store, data_dir: Path, size: int | None = None, token: str | None = None) -> str:
+def render_digest(store: Store, data_dir: Path, size: int | None = None, token: str | None = None,
+                  auto: bool = False) -> str:
     """The digest page: every job that passed the filters, best first (or the best `size`).
     With a token it has working buttons (served by `jobagent serve`)."""
     interactive = token is not None
@@ -251,7 +271,8 @@ def render_digest(store: Store, data_dir: Path, size: int | None = None, token: 
     body = [f"<h1>Job digest · {today}</h1>"]
     with_letter = sum(1 for r in rows if r.get("draft"))
     body.append(f"<p class='meta'>{len(rows)} jobs passed your filters, best first; {with_letter} have a letter. "
-                "Nothing is sent until you approve and click send yourself."
+                + ("Nothing is sent until you press <b>Apply for me</b> or <b>Send email</b> on a job."
+                   if auto and interactive else "Nothing is sent until you approve and click send yourself.")
                 + (" Press <b>Generate motivation letter</b> on any job to get one." if interactive else
                    " For clickable buttons run <code>jobagent serve</code>.") + "</p>")
     body.append("<div class='sticky'>")
@@ -279,9 +300,9 @@ def render_digest(store: Store, data_dir: Path, size: int | None = None, token: 
         body.append(f"<div class='card'><b>Follow-ups due</b><ul>{''.join(fu(r) for r in follow)}</ul></div>")
     if busy:
         body.append("<h2>In progress</h2>")
-        body += [_card(r, data_dir, interactive) for r in busy]
+        body += [_card(r, data_dir, interactive, auto) for r in busy]
         body.append("<h2>New for you</h2>")
-    body += [_card(r, data_dir, interactive) for r in rows] or ["<p>No new matching jobs today.</p>"]
+    body += [_card(r, data_dir, interactive, auto) for r in rows] or ["<p>No new matching jobs today.</p>"]
     script = f"<script>{FILTER_SCRIPT}</script>"
     if interactive:
         import json

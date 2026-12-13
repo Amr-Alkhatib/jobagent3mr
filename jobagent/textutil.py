@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import re
 import unicodedata
+from functools import lru_cache
 
 _TAG = re.compile(r"<[^>]+>")
 _WS = re.compile(r"\s+")
@@ -53,7 +54,9 @@ _DE_MARK = re.compile(
     r"^(werkstudent\w*|studentisch\w*|praktik\w*|hilfskraft|aushilfe|teilzeit|minijob|nebenjob|ausbildung|"
     r"mitarbeiter\w*|bereich|wissenschaftlich\w*|kaufm\w*|tutor(in|en|innen)|\w{3,}(ung|ungen|keit|heit|schaft))$"
 )
-_EN_MARK = re.compile(r"^(working|internships?|intern|interns)$")
+# English job words that German titles spell differently (Assistent, Forschung, Wissenschaftler).
+# Words German titles use as they are (Analyst, Engineer, Developer) are no evidence either way.
+_EN_MARK = re.compile(r"^(working|internships?|intern|interns|assistants?|research|researchers?|scientists?)$")
 
 
 def detect_language(text: str) -> str:
@@ -96,3 +99,32 @@ def on_domain(host: str, domain: str) -> bool:
     """host is domain itself or a subdomain of it: 'jobs.acme.de' is on 'acme.de', 'evilacme.de' is not."""
     host, domain = host.lower().rstrip("."), domain.lower().rstrip(".")
     return bool(domain) and (host == domain or host.endswith("." + domain))
+
+
+@lru_cache(maxsize=1)
+def _suffixes():
+    # The Public Suffix List (publicsuffix.org) as bundled in the publicsuffixlist package: no network
+    from publicsuffixlist import PublicSuffixList
+    return PublicSuffixList()
+
+
+def registrable_domain(host_or_url: str) -> str:
+    """The part of a host name one owner registers: 'jobs.acme.co.uk' -> 'acme.co.uk',
+    'careers.acme.de' -> 'acme.de', 'x.github.io' -> 'x.github.io'. Uses the Public Suffix List, so
+    '.co.uk', '.com.au' and hosting suffixes are never mistaken for a company. '' for a public suffix
+    itself ('co.uk') or an empty host; an IP address stays as it is."""
+    import ipaddress
+
+    raw = (host_or_url or "").strip()
+    host = host_of(raw if "//" in raw else "//" + raw)
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    if "." not in host:
+        return host  # 'localhost'
+    return _suffixes().privatesuffix(host) or ""
+

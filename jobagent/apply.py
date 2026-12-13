@@ -89,6 +89,57 @@ def save_draft(msg: EmailMessage) -> str:
     return folder
 
 
+def smtp_settings() -> tuple[str, int, str, str]:
+    """Outgoing mail. TUM: postout.lrz.de, port 587, STARTTLS, your TUM ID and TUM password (the same
+    sign-in as the mailbox, so nothing new to store)."""
+    host = secret("SMTP_HOST") or ("postout.lrz.de" if (secret("IMAP_HOST") or mailbox.DEFAULT_HOST).endswith("mwn.de")
+                                   else "")
+    port = int(secret("SMTP_PORT") or 587)
+    _, _, user, password = mailbox.settings()
+    return host, port, secret("SMTP_USER") or user, password
+
+
+def has_placeholders(text: str) -> bool:
+    """A letter that still has [TODO: ...] or [...] gaps is never sent."""
+    return bool(re.search(r"\[\s*(todo|tbd|xxx|\.\.\.|…)|\btodo\b", text or "", re.I))
+
+
+def send_email(msg: EmailMessage) -> str:
+    """Sends the application email with SMTP (STARTTLS) and keeps a copy in your Sent folder.
+    Called only for "Send email" / `jobagent apply <id> --send`, with applying.auto_submit on."""
+    import smtplib
+    import ssl
+
+    host, port, user, password = smtp_settings()
+    if not (host and user and password):
+        raise RuntimeError("Outgoing mail is not set up: run `jobagent login mail` (and set SMTP_HOST in .env "
+                           "if you do not use TUM mail).")
+    context = ssl.create_default_context()
+    names = mailbox.candidates(user, host) if host.endswith("lrz.de") else [user]
+    last = ""
+    for name in names:
+        try:
+            with smtplib.SMTP(host, port, timeout=60) as smtp:
+                smtp.starttls(context=context)
+                smtp.login(name, password)
+                smtp.send_message(msg)
+            break
+        except smtplib.SMTPAuthenticationError as exc:
+            err = exc.smtp_error
+            last = (err.decode(errors="replace") if isinstance(err, bytes) else str(err))[:200]
+            continue
+    else:
+        raise RuntimeError(f"{host} refused the sign-in for {user!r} ({last}).")
+    sent_folder = secret("IMAP_SENT_FOLDER") or "Sent Items"
+    try:
+        with mailbox.open_imap() as imap:
+            quoted = '"' + mailbox.imap_utf7_encode(sent_folder).replace('"', '\\"') + '"'
+            imap.append(quoted, "\\Seen", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+    except Exception as exc:  # the mail is sent either way
+        print(f"Sent. (Could not put a copy in '{sent_folder}': {exc}. Set IMAP_SENT_FOLDER in .env.)")
+    return host
+
+
 ENROLLMENT_WORDS = ("immatrikul", "studienbescheinigung", "enrollment certificate", "enrolment certificate",
                     "certificate of enrol", "proof of enrol", "einschreibebescheinigung")
 

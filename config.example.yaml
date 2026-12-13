@@ -142,3 +142,18 @@ apply:
   # Uploaded only to form fields that ask for it, attached to emails only when the ad asks
   enrollment_pdf: cv/Enrollment_Certificate.pdf
   follow_up_days: 7
+
+# Sending applications for you: the "Apply for me" and "Send email" buttons
+applying:
+  # true: the page offers "Apply for me" (fills the company's form and submits it) and "Send email".
+  # The agent never solves captchas: it waits until you have ticked them yourself.
+  auto_submit: false
+  # When sending, tick required privacy / terms / "my answers are true" boxes. Optional boxes
+  # (newsletter, talent pool, other positions) are never ticked. Every ticked box is logged.
+  accept_required_consent: true
+
+# Before the digest opens: one quick request per posting on Lever, Greenhouse, Workday, Ashby,
+# Workable and SmartRecruiters drops the ones that have closed (each job at most once a day)
+closed_check:
+  enabled: true
+  max_per_run: 150

@@ -2,17 +2,19 @@
 
 A personal assistant that finds working-student and tutoring jobs around Heilbronn, in Mannheim, Stuttgart and Karlsruhe, or remote,
 scores them against your CV with fixed rules, drafts tailored applications with Claude, and helps
-you apply. **You stay in control:** it never submits an application or sends an email. It saves
-drafts and opens pages; you review, edit and click send.
+you apply. **You stay in control:** nothing is sent until you press **Apply for me** or **Send email**
+on that one job, and those two buttons exist only when `applying.auto_submit: true` is set in
+`config.yaml` (it is off in `config.example.yaml`). Otherwise it saves drafts and fills forms, and you
+review, edit and click send.
 
 ## How it works
 
 ```
-every morning ─▶ collect ─▶ dedupe ─▶ rule filters ─▶ rule score ─▶ digest (+ letters for top 10)
+every morning ─▶ collect ─▶ dedupe ─▶ rule filters ─▶ rule score ─▶ closed-posting check ─▶ digest
                                                                                               │
-             you: review digest ─▶ approve / edit / skip ─▶ apply (draft or open page) ─▶ you send
+  you: review digest ─▶ generate letter / edit / skip ─▶ draft or fill (you send), or Apply for me (it sends)
                                                                                               │
-                                                    mark applied ─▶ follow-up reminder after 7 days
+                                                    applied ─▶ follow-up reminder after 7 days
 ```
 
 | Source | How it is used |
@@ -64,6 +66,22 @@ profile; anything missing becomes `[TODO: ...]` for you to fill in.
   agent's browser opens a web search for the same job; you click the company's own ad and its Apply
   button, press Enter in the terminal window, and it fills the form there. **Open ad** opens the
   board's page in your normal browser instead. No automation on those sites, ever.
+- With `applying.auto_submit: true`, two more buttons (each asks "are you sure?" first):
+  **Apply for me** fills the company's form *and sends it*, and **Send email** sends the email
+  application from your TUM mailbox. See "Apply for me" below.
+
+**Site know-how:** the form filler knows where Personio, Greenhouse, Lever, SmartRecruiters, Workday,
+Recruitee, Teamtailor, Workable and Ashby keep their form, CV upload, Next and Send buttons, and how
+their "thank you" page looks (`jobagent/sites.py`). Other sites use the generic rules.
+
+**Closed postings:** before the digest opens, one quick request per job on Lever, Greenhouse,
+Workday, Ashby, Workable and SmartRecruiters checks that the posting is still open (each job at most
+once a day, `closed_check` in config.yaml). Closed ones get the status `closed` and leave the list.
+Applying checks once more right before the form opens. Personio and other sites have no clear
+signal, so their jobs are never dropped by this check.
+
+**Screenshots:** every filled page is saved as a PNG in `data/applications/<job>/screens/`, plus one
+right before sending and one after, so you can see exactly what was sent.
 
 **Documents:**
 - `jobagent letter <id>`: the motivation letter as a PDF in your template (sender block, company
@@ -87,12 +105,26 @@ profile; anything missing becomes `[TODO: ...]` for you to fill in.
   config, database, browser profile and drafts are git-ignored.
 - **Claude runs locked down:** every Claude Code call runs with no file or command tools, denies
   anything not explicitly allowed, and may use only Canva's tools, and only for CV work.
-  Canva edits always happen on a copy; the prompt forbids deleting, sharing or publishing designs.
+- **Your original CV design stays out of reach.** Canva's tools can't be limited to one design, so
+  the CV work is split in two Claude runs. The first finds your design and copies it; it never sees
+  a job ad. The second edits and exports the copy; it reads the ad, but it is only told the copy's
+  ID, has no tool to search for or copy designs, and a hook (`jobagent/canva_guard.py`) blocks any
+  Canva call that names another design. Afterwards jobagent checks both runs' real tool calls, and
+  that the PDF link came from exporting the copy; otherwise nothing is used. No run can delete,
+  share, publish, upload or move a design.
 - **The agent's browser is separate** from your normal Chrome/Edge profile (`data/browser-profile`),
   so it never sees your other logins.
-- **Hard limits in code:** it refuses to click any button that submits/sends an application,
-  never ticks consent boxes, never solves CAPTCHAs, only opens verification links on the portal's
-  own domain, and asks before creating any account.
+- **Hard limits in code:** **Open and fill form** refuses to click any button that submits or sends
+  and never ticks a box. **Apply for me** sends only the job you pressed it on, only with
+  `applying.auto_submit: true`, ticks only *required* privacy/terms boxes (never newsletters, talent
+  pools or "other positions"), never ticks or solves a CAPTCHA (it waits for you), never clicks
+  anything about paying or ordering, never fills or sends on LinkedIn, Indeed, StepStone or XING, and
+  refuses a letter that still has a `[TODO]`. Both only open verification links on the portal's own
+  domain and ask before creating any account.
+- **Verification mail:** a code or link is only read from mail sent from the portal's own
+  registered domain (`.co.uk` and the like are handled with the Public Suffix List), or from the
+  domain its platform mails from (Workday: `myworkday.com`). When your mail server's DKIM/SPF/DMARC
+  check on the mail failed, the mail is ignored and you type the code yourself.
 - Remove everything: `jobagent secrets forget NAME` / `portal:<domain>`, and delete `data/`.
 
 ## Install (Windows, once)
@@ -170,8 +202,9 @@ itself with a green **Letter ready** badge, no refresh needed. Tick "with letter
 ones. Want the best few written automatically? Set `scoring.auto_letters` in config.yaml to a number
 (e.g. 5). Every job has buttons: Approve, Edit letter, Letter PDF,
 Save email draft or Open and fill form, Tailor CV, Mark applied, Skip, Mark as
-interview/offer/rejected. Keep the terminal open while you use them. Buttons that ask you questions (filling a form, tailoring the CV, a new search) open their
-own terminal window. Applying still only saves drafts or fills forms: you send and submit.
+interview/offer/rejected, and with `applying.auto_submit: true` also **Apply for me** or **Send
+email**. Keep the terminal open while you use them. Buttons that ask you questions (filling a form,
+applying, tailoring the CV, a new search) open their own terminal window.
 
 The same actions as commands:
 
@@ -186,6 +219,8 @@ jobagent edit 3f2a9c1b        # edit the cover letter (your version is used)
 jobagent approve 3f2a9c1b     # nothing can be applied without this
 jobagent apply 3f2a9c1b       # email draft, or open the page
 jobagent apply 3f2a9c1b --assist    # browser: log in / sign up, fill the form, you submit
+jobagent apply 3f2a9c1b --submit    # Apply for me: fill the form and send it (auto_submit on)
+jobagent apply 3f2a9c1b --send      # Send email: send the email application (auto_submit on)
 jobagent letter 3f2a9c1b      # letter PDF in your template
 jobagent cv tailor 3f2a9c1b   # CV tailored to this job (Canva copy + PDF)
 jobagent cv polish            # polish your CV (Canva copy + PDF, or a review when use_canva is false)
@@ -199,10 +234,47 @@ jobagent status               # pipeline counts
 
 Run it every morning automatically: `powershell -ExecutionPolicy Bypass -File scripts\schedule-daily.ps1`.
 
+## Apply for me
+
+Turn it on in `config.yaml`:
+
+```yaml
+applying:
+  auto_submit: true              # shows "Apply for me" and "Send email"
+  accept_required_consent: true  # tick required privacy/terms boxes when sending
+```
+
+**Apply for me** (`jobagent apply <id> --submit`) opens the agent's browser window and goes page by
+page:
+
+1. Checks the posting is still open (where the site says so clearly). Closed: nothing happens.
+2. Writes the letter first if the job has none, and refuses if the letter still has a `[TODO]`.
+3. Logs in or signs up as with **Open and fill form**, fills every field it knows, and uploads your
+   CV and letter.
+4. Ticks required privacy/terms/"my answers are true" boxes and prints each one (also in
+   `data/applications/<job>/application_log.txt`). Optional boxes stay empty.
+5. A required field it can't fill: it shows which and waits. Fill it in the window and press Enter.
+6. **A CAPTCHA: the window comes to the front, the terminal beeps, and it waits.** You tick or solve it
+   yourself, press Enter, and it goes on. The agent never clicks, solves or skips a CAPTCHA. The small
+   reCAPTCHA badge in the corner needs nothing and is ignored.
+7. Clicks Next until the last page, takes a screenshot, clicks Send, and reads the result: a
+   confirmation page marks the job **applied** and starts the follow-up timer. Without a clear
+   confirmation the window stays open and the job is marked **opened**; check the window and run
+   `jobagent mark <id> applied` if it went through.
+
+**Send email** (`jobagent apply <id> --send`) sends the same email that **Save email draft** would
+save, with your CV and letter attached, through TUM's mail server (`postout.lrz.de`, port 587, your
+TUM ID and password from the credential store, nothing new to enter), puts a copy in your Sent
+folder, and marks the job applied. Other mailboxes: set `SMTP_HOST`, `SMTP_PORT` and
+`IMAP_SENT_FOLDER` in `.env`.
+
+The site rules and the closed-posting signs follow the notes of
+[AIHawk](https://github.com/feder-cr/Jobs_Applier_AI_Agent) (MIT licence); the code is our own.
+
 ## Cost
 
-With `llm.backend: claude_code` (default) Claude runs on your Claude plan: up to 10 drafts a day
-plus your CV requests count toward your plan's usage limits. `llm.backend: api` uses a Console
+With `llm.backend: claude_code` (default) Claude runs on your Claude plan: each letter you generate
+and each CV request counts toward your plan's usage limits. `llm.backend: api` uses a Console
 API key instead (billed per token). `jobagent run --no-drafts` skips Claude entirely.
 
 ## Tests
@@ -252,4 +324,14 @@ Set up alerts like these instead, each with location Heilbronn (or Stuttgart, Ma
   allow `claude.exe` in your antivirus or firewall. jobagent's own `.env` is never passed to Claude Code.
 - **Mail sign-in fails (TUM)**: server `xmail.mwn.de`, port 993, SSL. The username is your TUM ID (like `ab12cde`), not your email address, and the password is your TUM password. Run `jobagent login mail --reset`; it tests the sign-in right away and also tries the `ads\ab12cde` form.
 
-Place coordinates in `jobagent/data/places_de.txt` come from GeoNames (geonames.org), licensed CC BY 4.0.
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Amr Alkhatib. You may use, change and share the
+code, also commercially, as long as the copyright and license notice stay with it. It comes without
+any warranty.
+
+Parts that come from others keep their own terms:
+- Place coordinates in `jobagent/data/places_de.txt` come from GeoNames (geonames.org), licensed CC BY 4.0.
+- The career-site rules and closed-posting signs follow the notes of
+  [AIHawk](https://github.com/feder-cr/Jobs_Applier_AI_Agent) (MIT); no code was copied.
+- Installed libraries (anthropic, httpx, Playwright, publicsuffixlist and others) keep their own licenses.

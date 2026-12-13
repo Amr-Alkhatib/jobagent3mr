@@ -59,6 +59,10 @@ _NOT_WEEKLY_AFTER = re.compile(r"^\W{0,3}(\w+\W+){0,2}?(tag|tägl|taegl|day|dail
                                r"vorlauf|im voraus|notice|frist|service|support|erreichbar|lieferung|delivery)", re.I)
 _NOT_WEEKLY_BEFORE = re.compile(r"(nach|after|within|innerhalb( von)?|binnen|alle|every|rund um die|around the|"
                                 r"erreichbar\w*|available|reachable)\s+$", re.I)
+# Earlier in the same part of the sentence: "Support-Hotline 8h", "Schichten von 6 Stunden"
+_NOT_WEEKLY_CONTEXT = re.compile(r"hotline|rufbereitschaft|bereitschaft|schicht|\bshifts?\b|pause|\bbreaks?\b|"
+                                 r"reaktionszeit|response time|lieferzeit|öffnungszeit|opening hours|erreichbar", re.I)
+_PART_BREAK = re.compile(r"[;,\n•|]|\.\s")
 
 @dataclass
 class FilterResult:
@@ -87,24 +91,49 @@ def hours_per_week(text: str) -> int | None:
         upper = int(m.group(2))
         if not 4 <= upper <= 45:
             continue
-        after = text[m.end(): m.end() + 25]
-        before = text[max(0, m.start() - 25): m.start()]
+        # Only the same part of the sentence counts: "6 Stunden, 20h/Woche" are two statements
+        after = _PART_BREAK.split(text[m.end(): m.end() + 25])[0]
+        before = _PART_BREAK.split(text[max(0, m.start() - 30): m.start()])[-1]
+        stated_weekly = bool(_WEEKLY.search(m.group(0)) or _WEEKLY.search(after[:15]))
         if _NOT_WEEKLY_AFTER.search(after) or _NOT_WEEKLY_BEFORE.search(before):
             continue
-        (weekly if _WEEKLY.search(m.group(0)) or _WEEKLY.search(after[:15]) else other).append(upper)
+        if not stated_weekly and _NOT_WEEKLY_CONTEXT.search(before):
+            continue
+        (weekly if stated_weekly else other).append(upper)
     bounds = weekly or other
     return min(bounds) if bounds else None
 
 
+# A sentence lists several things; "optional" only counts for the part about German:
+# "Sehr gute Deutsch- und Englischkenntnisse, SQL von Vorteil" still demands German.
+_CLAUSE_SPLIT = re.compile(r",|\s(?:but|aber|jedoch|sowie|while|whereas|however|während)\s")
+# The next part still talks about German: "Fließendes Deutsch, wäre von Vorteil", ", which is a plus"
+_REFERS_BACK = re.compile(r"(ist|sind|wäre|wären|is|are|would be|which|that|was|wird|werden)\b")
+
+
+def _clause(text: str) -> str:
+    return " ".join(re.sub(r"[:()\[\]/–-]", " ", text).split()) + " "
+
+
+def _optional_part(part: str) -> bool:
+    part = part.strip()
+    return bool(part) and bool(_REFERS_BACK.match(part) or _NOT_REQUIRED.match(part)) and bool(_NOT_REQUIRED.search(part))
+
+
 def needs_fluent_german(text: str) -> bool:
-    """True when the ad asks for fluent / C1+ German, unless that sentence says it is optional."""
+    """True when the ad asks for fluent / C1+ German, unless the part of the sentence about German
+    says it is optional (another skill marked "a plus" in the same sentence does not count)."""
     for sentence in re.split(r"[.!?;\n•]+", (text or "").lower()):
-        clean = " ".join(re.sub(r"[:()\[\]/–-]", " ", sentence).replace(",", " , ").split()) + " "
-        for pattern in FLUENT_GERMAN_PATTERNS:
-            for m in re.finditer(pattern, clean):
-                if _NOT_REQUIRED.search(clean) or _NEGATED_BEFORE.search(clean[: m.start()]):
-                    continue
-                return True
+        parts = [_clause(p) for p in _CLAUSE_SPLIT.split(sentence)]
+        for i, part in enumerate(parts):
+            following = parts[i + 1] if i + 1 < len(parts) else ""
+            for pattern in FLUENT_GERMAN_PATTERNS:
+                for m in re.finditer(pattern, part):
+                    if _NEGATED_BEFORE.search(part[: m.start()]):
+                        continue
+                    if _NOT_REQUIRED.search(part) or _optional_part(following):
+                        continue
+                    return True
     return False
 
 
