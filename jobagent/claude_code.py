@@ -7,7 +7,7 @@ is stored by this tool.
 Every call runs `claude -p` with:
 - no built-in tools (`--tools ""`): Claude cannot read files or run commands;
 - `--permission-mode dontAsk`: anything not explicitly allowed is denied;
-- Canva tools allowed only when the caller asks for Canva, all MCP tools denied otherwise;
+- only the listed Canva tools (CANVA_TOOLS) when the caller asks for Canva, all MCP tools denied otherwise;
 - `--no-session-persistence`, and the content passed on stdin (not on the command line).
 """
 from __future__ import annotations
@@ -23,6 +23,15 @@ from urllib.parse import urlsplit
 
 CANVA_NAME = "canva"
 CANVA_URL = "https://mcp.canva.com/mcp"
+# The only Canva tools the CV flow may use: find, read, copy, edit and export a design. Nothing that
+# fetches from a URL, uploads, shares, publishes, comments or deletes (the job ad Claude reads is
+# written by strangers, so it must not be able to reach anything else).
+CANVA_TOOLS = ("search-designs", "resolve-shortlink", "read-design", "copy-design", "edit-design-v2",
+               "get-export-formats", "export-design", "help")
+
+
+def canva_allowed_tools() -> str:
+    return ",".join(f"mcp__{CANVA_NAME}__{name}" for name in CANVA_TOOLS)
 
 
 class ClaudeCodeError(RuntimeError):
@@ -192,7 +201,7 @@ def ask(prompt: str, content: str, schema: dict, *, canva: bool = False, model: 
         "--max-turns", str(max_turns if canva else 3),
     ]
     if canva:
-        args += ["--allowedTools", f"mcp__{CANVA_NAME}"]
+        args += ["--allowedTools", canva_allowed_tools()]
     else:
         args += ["--disallowedTools", "mcp__*"]
     if system:

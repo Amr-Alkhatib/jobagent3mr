@@ -1,9 +1,10 @@
-# Secrets and personal data: never commit these
-.env
-config.yaml
-profile.yaml
-cv/
-data/
+# Secrets and personal data: never commit these.
+# The leading / means "only at the top of the project": jobagent/data/ (the town list) must stay in git.
+/.env
+/config.yaml
+/profile.yaml
+/cv/
+/data/
 *.pdf
 
 # Python

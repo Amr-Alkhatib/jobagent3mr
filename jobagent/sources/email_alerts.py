@@ -13,22 +13,31 @@ import logging
 import re
 from datetime import datetime, timedelta
 from email.message import Message
+from email.utils import parseaddr
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import mailbox
 from ..models import Job
+from ..textutil import host_of, on_domain, web_url
 
 log = logging.getLogger("jobagent.sources.email_alerts")
 
+# Sender domains of each board's alert emails (the From address must be on one of them)
 SENDERS = {
-    "linkedin": ["jobalerts-noreply@linkedin.com", "jobs-noreply@linkedin.com", "linkedin.com"],
-    "indeed": ["alert@indeed.com", "donotreply@jobalert.indeed.com", "indeed.com"],
-    "stepstone": ["stepstone.de", "stepstone.com"],
+    "linkedin": ("linkedin.com",),
+    "indeed": ("indeed.com", "indeed.de"),
+    "stepstone": ("stepstone.de", "stepstone.com"),
+}
+# Hosts a job link must be on. Links are rebuilt from the job id, so nothing else from the email survives.
+LINK_HOSTS = {
+    "linkedin": ("linkedin.com",),
+    "indeed": ("indeed.com", "indeed.de"),
+    "stepstone": ("stepstone.de",),
 }
 
-_LINKEDIN = re.compile(r"linkedin\.com/(?:comm/)?jobs/view/(\d+)")
-_STEPSTONE = re.compile(r"stepstone\.de/stellenangebote--[^?#\"']*?--(\d+)-inline\.html")
+_LINKEDIN = re.compile(r"^/(?:comm/)?jobs/view/(\d+)")
+_STEPSTONE = re.compile(r"^/stellenangebote--[\w%.\-]*?--(\d+)-inline\.html$")
 _NOISE = re.compile(
     r"^(view job|apply|jetzt bewerben|mehr anzeigen|see all jobs|alle jobs|unsubscribe|abmelden|"
     r"easy apply|einfach bewerben|new|neu|promoted|gesponsert|\d+ (applicants|bewerber).*|"
@@ -85,23 +94,23 @@ def _unwrap(href: str) -> str:
 
 
 def canonical(board: str, href: str) -> tuple[str, str] | None:
-    """(job id, clean URL) for a link that points at a job, else None."""
+    """(job id, clean URL) for a link that points at a job on the board's own site, else None.
+    The URL is rebuilt from the job id: a link to any other site (or a javascript: link) is dropped."""
     href = _unwrap(href)
+    if not web_url(href) or not any(on_domain(host_of(href), d) for d in LINK_HOSTS.get(board, ())):
+        return None
+    path = urlparse(href).path
     if board == "linkedin":
-        m = _LINKEDIN.search(href)
+        m = _LINKEDIN.match(path)
         return (m.group(1), f"https://www.linkedin.com/jobs/view/{m.group(1)}/") if m else None
     if board == "indeed":
-        if "indeed." not in href:
-            return None
         jk = parse_qs(urlparse(href).query).get("jk")
-        if jk:
+        if jk and re.fullmatch(r"[0-9a-f]{8,32}", jk[0]):
             return jk[0], f"https://de.indeed.com/viewjob?jk={jk[0]}"
         return None
     if board == "stepstone":
-        m = _STEPSTONE.search(href)
-        if m:
-            return m.group(1), href.split("?")[0]
-        return None
+        m = _STEPSTONE.match(path)
+        return (m.group(1), f"https://www.stepstone.de{path}") if m else None
     return None
 
 
@@ -159,9 +168,10 @@ def _html_part(msg: Message) -> str:
 
 
 def _board_for(sender: str) -> str | None:
-    sender = sender.lower()
-    for board, needles in SENDERS.items():
-        if any(n in sender for n in needles):
+    """Which board sent this email, judged by the domain of the From address."""
+    domain = parseaddr(sender or "")[1].lower().rpartition("@")[2]
+    for board, domains in SENDERS.items():
+        if domain and any(on_domain(domain, d) for d in domains):
             return board
     return None
 
@@ -175,9 +185,12 @@ def collect(cfg: dict) -> list[Job]:
     try:
         with mailbox.open_imap() as imap:
             imap.select("INBOX", readonly=True)  # read-only: nothing is marked or moved
-            for board, needles in SENDERS.items():
-                _, data = imap.search(None, "SINCE", since, "FROM", f'"{needles[-1]}"')
-                for num in (data[0] or b"").split():
+            for board, domains in SENDERS.items():
+                nums: list[bytes] = []
+                for domain in domains:  # stepstone.de and stepstone.com both send alerts
+                    _, data = imap.search(None, "SINCE", since, "FROM", f'"{domain}"')
+                    nums += [n for n in (data[0] or b"").split() if n not in nums]
+                for num in nums:
                     _, msg_data = imap.fetch(num, "(BODY.PEEK[])")
                     msg = email.message_from_bytes(msg_data[0][1])
                     if _board_for(msg.get("From", "")) != board:

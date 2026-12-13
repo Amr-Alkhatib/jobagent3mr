@@ -17,14 +17,21 @@ REMOTE_PATTERNS = [
 ]
 
 FLUENT_GERMAN_PATTERNS = [
-    r"(fließend|fliessend|verhandlungssicher|sehr gut\w*|exzellent\w*|hervorragend\w*)\w*\s+(\w+\s+){0,2}deutsch",
-    r"deutsch\w*\s+(\w+\s+){0,3}(fließend|fliessend|verhandlungssicher|muttersprach\w*|c1|c2)",
-    r"deutschkenntnisse\s+(\w+\s+){0,2}(auf\s+)?(c1|c2|muttersprach\w*|verhandlungssicher)",
-    r"(sehr gute|exzellente|hervorragende|verhandlungssichere)\s+deutschkenntnisse",
-    r"(fluent|native|business[- ]level|excellent|proficient)\s+(\w+\s+){0,2}german",
-    r"german\s+(\w+\s+){0,2}(fluent|fluency|native|c1|c2)",
-    r"(c1|c2)\s*(level)?\s*(in\s+)?german",
+    r"(fließend\w*|fliessend\w*|verhandlungssicher\w*|sehr gut\w*|exzellent\w*|hervorragend\w*)\s+(\w+\s+){0,3}deutsch",
+    r"deutsch\w*\s+(\w+\s+){0,3}(fließend|fliessend|verhandlungssicher|muttersprach\w*|c1|c2)\b",
+    r"(sehr gute|exzellente|hervorragende|verhandlungssichere)\s+(\w+\s+){0,3}deutschkenntnisse",
+    r"(fluent|fluently|native|business[- ]level|excellent|proficient|proficiency)\s+(\w+\s+){0,3}german",
+    r"german\s+(\w+\s+){0,3}(fluent|fluency|native|c1|c2)\b",
+    r"\b(c1|c2)\s*(level)?\s*(in\s+)?(german|deutsch)",
 ]
+# "... ist nicht erforderlich", "no German needed", "German is a plus": not a requirement
+_NOT_REQUIRED = re.compile(
+    r"nicht\s+(zwingend\s+)?(erforderlich|notwendig|nötig|vorausgesetzt|verpflichtend|benötigt|gefordert)|"
+    r"kein(e|en)?\s+(muss|voraussetzung|pflicht)|von vorteil|wünschenswert|wuenschenswert|ein plus|"
+    r"not\s+(required|necessary|needed|mandatory|a must|essential)|no need|optional|nice[- ]to[- ]have|"
+    r"\ba plus\b|an advantage|is a bonus|beneficial|preferred but"
+)
+_NEGATED_BEFORE = re.compile(r"(\bkein\w*|\bohne|\bno|\bnot|\bwithout)\s+(\w+\s+){0,2}$")
 
 # Some office days, some home office. "Workplace: ..." is written by the career-feed sources.
 HYBRID_PATTERNS = [
@@ -42,11 +49,16 @@ FOREIGN = (
 
 # "bis zu 20 Stunden", "15-20 h/Woche", "20 hours per week", "max. 20 Std."
 _HOURS = re.compile(
-    r"(?:(\d{1,2})\s*(?:-|–|bis|to)\s*)?(\d{1,2})(?:[.,]\d)?\s*"
-    r"(?:std\.?|stunden|h\b|hrs?\b|hours?|wochenstunden)(?:\s*(?:/|pro|per|in der|a|je)\s*(?:woche|week|wo\.?))?",
+    r"(?<![\d.,])(?:(\d{1,2})\s*(?:-|–|bis|to)\s*)?(\d{1,2})(?:[.,]\d)?\s*"
+    r"(?:std\.?|stunden|h\b|hrs?\b|hours?|wochenstunden)(?![-–]\w)"
+    r"(?:\s*(?:/|pro|per|in der|a|je)\s*(?:woche|week|wo\.?))?",
     re.I,
 )
-
+_WEEKLY = re.compile(r"woche|week|wöchentl|woechentl|wochenstunden|/\s*wo\b|monat|month", re.I)
+_NOT_WEEKLY_AFTER = re.compile(r"^\W{0,3}(\w+\W+){0,2}?(tag|tägl|taegl|day|daily|pause|break|schicht|shift|vorher|"
+                               r"vorlauf|im voraus|notice|frist|service|support|erreichbar|lieferung|delivery)", re.I)
+_NOT_WEEKLY_BEFORE = re.compile(r"(nach|after|within|innerhalb( von)?|binnen|alle|every|rund um die|around the|"
+                                r"erreichbar\w*|available|reachable)\s+$", re.I)
 
 @dataclass
 class FilterResult:
@@ -66,21 +78,34 @@ class FilterResult:
 
 
 def hours_per_week(text: str) -> int | None:
-    """Smallest stated weekly upper bound, ignoring daily-hour and >45h noise."""
-    bounds = []
-    for m in _HOURS.finditer(text or ""):
-        tail = text[m.end(): m.end() + 12].lower()
-        if "tag" in tail or "day" in tail:
-            continue
+    """Weekly hours the ad states. Numbers that say "per week" win; daily hours, breaks,
+    "24h service", "after 6 hours" and anything above 45 are ignored. Of what is left, the
+    smallest upper bound counts ("20 h/week, 40 in the semester break" -> 20)."""
+    text = text or ""
+    weekly, other = [], []
+    for m in _HOURS.finditer(text):
         upper = int(m.group(2))
-        if 4 <= upper <= 45:
-            bounds.append(upper)
+        if not 4 <= upper <= 45:
+            continue
+        after = text[m.end(): m.end() + 25]
+        before = text[max(0, m.start() - 25): m.start()]
+        if _NOT_WEEKLY_AFTER.search(after) or _NOT_WEEKLY_BEFORE.search(before):
+            continue
+        (weekly if _WEEKLY.search(m.group(0)) or _WEEKLY.search(after[:15]) else other).append(upper)
+    bounds = weekly or other
     return min(bounds) if bounds else None
 
 
 def needs_fluent_german(text: str) -> bool:
-    low = (text or "").lower()
-    return any(re.search(p, low) for p in FLUENT_GERMAN_PATTERNS)
+    """True when the ad asks for fluent / C1+ German, unless that sentence says it is optional."""
+    for sentence in re.split(r"[.!?;\n•]+", (text or "").lower()):
+        clean = " ".join(re.sub(r"[:()\[\]/–-]", " ", sentence).replace(",", " , ").split()) + " "
+        for pattern in FLUENT_GERMAN_PATTERNS:
+            for m in re.finditer(pattern, clean):
+                if _NOT_REQUIRED.search(clean) or _NEGATED_BEFORE.search(clean[: m.start()]):
+                    continue
+                return True
+    return False
 
 
 def is_remote(job: Job) -> bool:

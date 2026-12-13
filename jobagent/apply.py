@@ -16,17 +16,18 @@ import webbrowser
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 from . import mailbox
 from .config import secret
+from .textutil import host_of, on_domain, web_url
 
 NO_AUTOMATION_DOMAINS = ("linkedin.com", "indeed.com", "stepstone.de", "stepstone.com", "xing.com")
 
 
 def is_board_link(url: str) -> bool:
-    host = urlparse(url).netloc.lower()
-    return any(host == d or host.endswith("." + d) for d in NO_AUTOMATION_DOMAINS)
+    host = host_of(url)
+    return any(on_domain(host, d) for d in NO_AUTOMATION_DOMAINS)
 
 
 # Job boards whose ad pages link on to the company's form: fine to open, but not the form itself
@@ -35,8 +36,8 @@ _GENDER = re.compile(r"\((?:[mwfdx]\s*[/|,]\s*){1,3}[mwfdx]\)|\(all genders?\)",
 
 
 def _host_in(url: str, domains: tuple[str, ...]) -> bool:
-    host = urlparse(url).netloc.lower()
-    return any(host == d or host.endswith("." + d) for d in domains)
+    host = host_of(url)
+    return any(on_domain(host, d) for d in domains)
 
 
 def search_url(row: dict) -> str:
@@ -49,7 +50,7 @@ def apply_target(row: dict) -> tuple[str, str]:
     """Where the form assistant starts, and what kind of page that is:
     'company' (the company's own site or its job portal), 'ad' (a job-board ad that links on to the
     company's form), or 'search' (the job is known only from LinkedIn/Indeed/StepStone/XING)."""
-    urls = [u for u in [row.get("url") or "", *(row.get("extra_urls") or [])] if u.startswith("http")]
+    urls = [u for u in (web_url(x) for x in [row.get("url") or "", *(row.get("extra_urls") or [])]) if u]
     direct = [u for u in urls if not is_board_link(u) and not _host_in(u, AGGREGATORS)]
     if direct:
         return direct[0], "company"
@@ -81,7 +82,7 @@ def save_draft(msg: EmailMessage) -> str:
     if not mailbox.is_configured():
         raise RuntimeError("Mailbox not set up. Run: jobagent login mail")
     with mailbox.open_imap() as imap:
-        quoted = '"' + folder.replace('"', '\\"') + '"'
+        quoted = '"' + mailbox.imap_utf7_encode(folder).replace('"', '\\"') + '"'
         status, _ = imap.append(quoted, "\\Draft", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
         if status != "OK":
             raise RuntimeError(f"Could not save draft to folder {folder!r}; check IMAP_DRAFTS_FOLDER")
@@ -98,6 +99,9 @@ def wants_enrollment(text: str) -> bool:
 
 
 def open_link(url: str) -> None:
+    """Opens a web page in your normal browser. Only http(s): never a file, program or script link."""
+    if not web_url(url):
+        raise ValueError(f"Not a web address, not opening it: {url[:80]!r}")
     webbrowser.open(url)
 
 

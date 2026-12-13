@@ -78,6 +78,9 @@ def score_job(job: Job, fr: FilterResult, profile: dict, now: datetime | None = 
     own_en = CEFR.get(str(profile.get("languages", {}).get("english", "")).lower(), 0)
     if fr.needs_fluent_german and own_de < CEFR["c1"]:
         s.add("Language", -15, "Asks for fluent German, above your level")
+    elif not (job.description or "").strip():
+        # Only the title is known (alert emails, ads not read in full): no language bonus either way
+        s.add("Language", 0, f"Only the title is known; it looks {'English' if lang == 'en' else 'German'}")
     elif lang == "en" and own_en >= CEFR["b2"]:
         s.add("Language", 10, "Ad is in English")
     elif lang == "de" and own_de >= CEFR["b1"]:

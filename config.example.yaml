@@ -98,9 +98,10 @@ sources:
   personio: []
   # SmartRecruiters (jobs.smartrecruiters.com/<Company>/...): Bosch has many working-student
   # jobs around Stuttgart and in Abstatt near Heilbronn. Add other companies the same way.
+  # SAP's job site (jobs.sap.com) runs on SmartRecruiters as "SAPITBusinessSysteme".
   smartrecruiters:
     enabled: true
-    companies: [BoschGroup]
+    companies: [SAPITBusinessSysteme, BoschGroup]
     queries: [werkstudent, working student, praktikum]
     # Full ads are fetched only for student jobs near you, remote, or at a referral company
     max_details: 80

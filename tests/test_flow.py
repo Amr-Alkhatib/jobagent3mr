@@ -132,8 +132,27 @@ def test_email_draft_has_cv(tmp_path):
 
 def test_private_files_are_gitignored():
     ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
-    for entry in (".env", "config.yaml", "profile.yaml", "cv/", "data/"):
+    for entry in ("/.env", "/config.yaml", "/profile.yaml", "/cv/", "/data/"):
         assert entry in ignored
+
+
+def test_gitignore_keeps_the_code_and_drops_private_files(tmp_path):
+    """Ask git itself: private files are ignored, the shipped town list is not."""
+    import shutil
+    import subprocess
+    if not shutil.which("git"):
+        pytest.skip("git is not installed")
+    shutil.copy(ROOT / ".gitignore", tmp_path / ".gitignore")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+
+    def ignored(path: str) -> bool:
+        return subprocess.run(["git", "check-ignore", "-q", path], cwd=tmp_path).returncode == 0
+
+    for private in (".env", "config.yaml", "profile.yaml", "cv/CV.pdf", "data/jobs.db", "data/browser-profile/x"):
+        assert ignored(private), private
+    for shipped in ("jobagent/data/places_de.txt", "jobagent/data/__init__.py", "jobagent/geo.py",
+                    "config.example.yaml", "profile.example.yaml", ".env.example"):
+        assert not ignored(shipped), shipped
 
 
 def test_no_secrets_in_code():
