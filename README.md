@@ -51,8 +51,10 @@ to refer you, such as SAP and osapiens. Jobs there:
   a referral.
 
 **Drafts (Claude Opus 5.5):** cover letter in the ad's language (German or English), the 2–3 most
-relevant projects, and answers to usual screening questions. It may only use facts from your CV and
-profile; anything missing becomes `[TODO: ...]` for you to fill in.
+relevant projects, and answers to usual screening questions. It may only use facts from your CV,
+profile and `screening_facts`; anything missing becomes `[TODO: ...]` for you to fill in (in the
+`apply_for_me` mode the agent clears these gaps itself before sending, see
+[Letter gaps](#letter-gaps)).
 
 **Apply** (every card on the page says which button fits; pressing it also approves the job):
 - Ad with an application email → **Save email draft**: an email **draft** with your CV and the letter PDF attached is saved in your mailbox's Drafts folder. You send it.
@@ -136,7 +138,8 @@ right before submitting and one after, so you can see exactly what was sent.
     message as sent (`jobagent show <id>`, and the job's card).
   - In every mode: it never pays, never ticks or solves a CAPTCHA (it waits for you), never ticks an
     optional box (newsletter, talent pool, other positions, longer data retention), never fills or
-    sends on LinkedIn, Indeed, StepStone or XING, never sends a letter that still has a `[TODO]`,
+    sends on LinkedIn, Indeed, StepStone or XING, never sends a letter that still has a `[TODO]` or
+    `[...]` or says something about you that your CV, profile and screening facts do not support,
     and only opens verification links on the portal's own domain.
 - **Verification mail:** a code or link is only read from mail sent from the portal's own
   registered domain (`.co.uk` and the like are handled with the Public Suffix List), or from the
@@ -224,7 +227,7 @@ ones. Want the best few written automatically? Set `scoring.auto_letters` in con
 Save email draft or Open and fill form, Tailor CV, Mark applied, Skip, Mark as
 interview/offer/rejected, and with `applying.mode: apply_for_me` also **Apply for me** or **Send
 email**. Keep the terminal open while you use them. Buttons that ask you questions (filling a form,
-applying, tailoring the CV, a new search) open their own terminal window.
+applying, sending an email, tailoring the CV, a new search) open their own terminal window.
 
 The same actions as commands:
 
@@ -245,6 +248,7 @@ jobagent letter 3f2a9c1b      # letter PDF in your template
 jobagent cv tailor 3f2a9c1b   # CV tailored to this job (Canva copy + PDF)
 jobagent cv polish            # polish your CV (Canva copy + PDF, or a review when use_canva is false)
 jobagent doctor               # check sign-ins and settings
+jobagent profile gaps         # facts your letters needed that profile.yaml lacks; asks for them in one go
 jobagent mark 3f2a9c1b applied      # starts the 7-day follow-up timer
 jobagent followups            # what is due
 jobagent followup 3f2a9c1b    # follow-up email draft (or text to paste)
@@ -272,7 +276,7 @@ page:
 
 1. Refuses a job you already applied to (or the same company and title within 6 months) unless you
    pass `--again`, and checks the posting is still open (where the site says so clearly).
-2. Writes the letter first if the job has none, and refuses if the letter still has a `[TODO]`.
+2. Writes the letter first if the job has none, and clears its gaps (see [Letter gaps](#letter-gaps)).
 3. Opens the form with the ad's own Apply button, logs in with your saved account, or creates the
    portal account without asking (the generated password goes into your credential store first)
    and reads the verification code from the portal's own sender. If you already have an account on
@@ -281,13 +285,19 @@ page:
    Optional boxes stay empty. A "my answers are true and complete" box is ticked only when every
    required answer on that page came from your profile, CV, letter or you; if it guessed anything
    there, it stops and asks.
-5. **It stops and asks** (the window comes to the front and the terminal beeps; fix it in the window
+5. **A required question your profile has no answer for is asked in the terminal**, e.g. "The form
+   asks (required): Wie haben Sie von uns erfahren?" with the choices numbered for a dropdown or
+   radio buttons. Type the answer or the number and it goes into the form. Then "Use this answer when
+   another form asks the same? [Y/n]": yes keeps it on your computer (`data/form_answers.json`), and
+   the next form with that question gets it without asking. Enter instead of an answer leaves the
+   field to you in the browser window.
+6. **It stops and asks** (the window comes to the front and the terminal beeps; fix it in the window
    and press Enter, or `s` to skip the job) at: a CAPTCHA (you solve it, it goes on; the small
-   reCAPTCHA badge in the corner needs nothing), a required field it can't fill, a file the form
+   reCAPTCHA badge in the corner needs nothing), a required field you left for the window, a file the form
    wants that you don't have, anything about payment, a page it doesn't understand, an error after
    submitting, and a page in a language it has no button and consent words for (today anything but
    German and English).
-6. Clicks Next until the last page, takes a screenshot, clicks Submit, and reads the result: a
+7. Clicks Next until the last page, takes a screenshot, clicks Submit, and reads the result: a
    confirmation page marks the job **applied** and starts the follow-up timer. Without a clear
    confirmation the job is marked **not confirmed** (the follow-up timer starts too); check the
    screenshots and run `jobagent mark <id> applied` if it went through.
@@ -301,7 +311,62 @@ it under "Sent by the agent".
 save, with your CV and letter attached, through TUM's mail server (`postout.lrz.de`, port 587, your
 TUM ID and password from the credential store, nothing new to enter), puts a copy in your Sent
 folder, keeps the message as sent (`.eml`) in the job's record, and marks the job applied. Other mailboxes: set `SMTP_HOST`, `SMTP_PORT` and
-`IMAP_SENT_FOLDER` in `.env`.
+`IMAP_SENT_FOLDER` in `.env`. It clears the letter's gaps first, the same way.
+
+### Letter gaps
+
+A letter can come back with a `[TODO: ...]` or `[...]` where a fact was missing. **Assist** stops
+and shows you the sentence: fill it with **Edit letter**, nothing is sent or filled until then.
+**Apply for me** (both `--submit` and `--send`) clears every gap before anything leaves your
+computer, and never makes a fact up:
+
+1. **Fill from your data.** When the fact is in `profile.yaml` (including `screening_facts`), your
+   CV or `config.yaml` (start date, hours per week, address, semester, graduation, languages, work
+   permit, salary, grade, university, degree, phone, email), it is written in, in the letter's
+   language (`2027-01-01` becomes "1. Januar 2027").
+2. **Ask once, then remember.** When the ad asks for the fact and you have not given it, the
+   terminal asks one short question, e.g. "The ad asks for your salary expectation. What should the
+   letter say?". Your answer is saved under `screening_facts` in `profile.yaml` (comments kept) and
+   used for every later letter. Press Enter to leave it out: the sentence is rewritten without it,
+   and that question is never asked again either.
+3. **Rewrite instead of inventing.** Anything else (the ad didn't ask for it, or there is no fact to
+   look up) goes to Claude, which rewrites only that sentence so it no longer needs the fact.
+4. **Check again, and ask you.** No `[TODO]` or `[...]` may be left, every number in the letter must
+   appear in your profile, CV, config or the ad, and Claude checks each changed letter for statements
+   about you that your profile, screening facts and CV do not support. A sentence that fails becomes
+   a question in the terminal, before the company's page is opened:
+   - a statement Claude can't find in your data: "Is it true? [y/N]". **y** keeps it (for this job;
+     you're not asked about it again), then "Use it for every later letter too?": **y** saves the
+     sentence under `screening_facts`, or type a general version to save instead. **n** (or Enter)
+     has Claude rewrite the sentence without it, and the new sentence is checked again.
+   - a number that isn't in your data or the ad: "Is it right? [y/N]", the same way.
+   - a gap that is still there: "What goes in [TODO: ...]?" Type it, or press Enter to have the
+     sentence rewritten without it.
+
+   Ctrl+C stops at any question and nothing is sent. Without a terminal (a scheduled run) nothing is
+   sent: it shows the sentence, and **Apply for me** on the job's card asks you.
+5. **Record.** The before and after of every changed sentence goes into the job's history and the
+   record of what was sent (`jobagent show <id>`, and the card).
+
+To avoid gaps in the first place, the drafting prompt already gets your screening facts, and
+`jobagent profile gaps` lists the facts earlier letters needed that you have not given yet (with how
+many letters needed each) and asks for them in one go.
+
+On-site days and commuting are only promised as `screening_facts: on_site` says. Write where you can
+be in person there once, for example:
+
+```yaml
+screening_facts:
+  on_site: "I can always be on site for SAP and osapiens, and for any company located in Baden-Württemberg,
+    on as many days a week as the job asks (I commute from Heilbronn); on the other days I can work remotely."
+```
+
+Letters for those jobs then use it without asking. For a job elsewhere that requires office days,
+the letter leaves the promise out, and if the ad asks and you have no `on_site` yet, Apply for me
+asks you once.
+
+An older config with `auto_submit: true` still works; Apply for me offers to update the line to
+`mode: apply_for_me` for you (y/n), keeping the rest of the file.
 
 The site rules and the closed-posting signs follow the notes of
 [AIHawk](https://github.com/feder-cr/Jobs_Applier_AI_Agent) (MIT licence); the code is our own.
@@ -338,6 +403,10 @@ Both are free and take a few minutes. The keys go into the Windows credential st
 3. Run `jobagent login jooble` and paste it. `jobagent doctor` shows whether both keys work.
 
 The next `jobagent run` uses them automatically and prints how many jobs each one found.
+
+Both limit how often one key may search. When one answers "too many requests" (HTTP 429), the agent
+waits as asked (at most 30 seconds) and tries once more; if it is still refused, it prints one line
+and skips that source's other searches for this run. The next run tries again.
 
 ## Better job alerts (LinkedIn, Indeed, StepStone)
 

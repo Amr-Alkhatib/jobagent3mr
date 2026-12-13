@@ -95,8 +95,10 @@ def test_truth_box_is_ticked_when_every_answer_is_from_the_profile(pw, tmp_path,
 
 def test_truth_box_stays_unticked_and_it_stops_when_a_required_field_was_skipped(pw, tmp_path, home):  # noqa: F811
     extra = "<label for=q>Lieblingsfarbe *</label><input id=q name=color required>" + TRUTH_BOX
-    res, page, ctx, asked = _run(pw, tmp_path, home, _form(extra=extra), answers=("s",))
-    assert res.status == "stopped" and "Lieblingsfarbe" in asked[0] and len(asked) == 1
+    # [Enter] at the terminal question leaves it for the window; then "s" skips the job
+    res, page, ctx, asked = _run(pw, tmp_path, home, _form(extra=extra), answers=("", "s"))
+    assert res.status == "stopped" and asked[0].startswith("Your answer") and "Lieblingsfarbe" in asked[1]
+    assert len(asked) == 2
     assert not _checked(page, "truth") and "Vielen Dank" not in page.inner_text("body")
     assert not any("wahrheitsgemäß" in t for t in res.ticked)
     ctx.close()
@@ -306,3 +308,19 @@ def test_assist_still_asks_before_creating_an_account(pw, tmp_path, monkeypatch)
     browser.handle_auth(page, ctx, {"email": "max@example.com"}, ask=lambda p: asked.append(p) or "n")
     assert "[y/N]" in asked[0] and page.title() != "CREATED" and not _checked(page, "privacy")
     ctx.close()
+
+
+def test_the_old_auto_submit_line_is_updated_when_you_say_yes(home, capsys):  # noqa: F811
+    from jobagent import modes as m
+    cfg = home / "config.yaml"
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace("mode: assist", "auto_submit: true  # old key"),
+                   encoding="utf-8")
+    s = load_settings(home)
+    assert m.upgrade_config(s, ask=lambda p: "n") is False and "auto_submit: true" in cfg.read_text(encoding="utf-8")
+    assert m.upgrade_config(s, ask=lambda p: "") is True                     # [Y/n]: Enter is yes
+    text = cfg.read_text(encoding="utf-8")
+    import yaml
+    assert "mode: apply_for_me  # old key" in text and "accept_required_consent" in text   # comments kept
+    assert "auto_submit" not in yaml.safe_load(text)["applying"]
+    assert m.configured(load_settings(home)) == m.APPLY_FOR_ME
+    assert m.upgrade_config(load_settings(home), ask=lambda p: pytest.fail("asked again")) is False
