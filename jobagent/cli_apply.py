@@ -125,6 +125,8 @@ def cmd_apply(s, args):
     r = _job(store, args.id)
     sending = args.submit or args.send
     mode = modes.effective(s)
+    if sending:
+        modes.upgrade_config(s, ask=input)   # an old `auto_submit:` line: offers to update it (y/n)
     if sending and mode == modes.ASSIST:
         raise SystemExit(modes.ASSIST_REFUSAL)
     if sending and not getattr(args, "again", False):

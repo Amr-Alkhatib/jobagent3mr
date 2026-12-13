@@ -95,7 +95,10 @@ def lines(rec: dict) -> list[str]:
     if rec.get("eml"):
         out.append(f"  Message as sent: {Path(rec.get('_path', '')).with_name(rec['eml'])}")
     for c in rec.get("letter_changes") or []:
-        out.append(f"  Letter changed ({c.get('how', '')}): \"{c.get('before', '')}\" -> \"{c.get('after', '')}\"")
+        if c.get("before") == c.get("after"):
+            out.append(f"  Letter sentence kept ({c.get('how', '')}): \"{c.get('before', '')}\"")
+        else:
+            out.append(f"  Letter changed ({c.get('how', '')}): \"{c.get('before', '')}\" -> \"{c.get('after', '')}\"")
     if rec.get("letter"):
         out.append("  Letter:")
         out += [f"    {line}" for line in rec["letter"].splitlines()]
@@ -130,8 +133,9 @@ def html(rec: dict) -> str:
     if rec.get("eml"):
         parts.append(f"<p>Message as sent: {escape(rec['eml'])}</p>")
     if rec.get("letter_changes"):
-        parts.append("<p>Letter sentences changed before sending:</p><ul>" + "".join(
-            f"<li>{escape(c.get('how', ''))}: <s>{escape(c.get('before', ''))}</s> → {escape(c.get('after', ''))}</li>"
+        parts.append("<p>Letter sentences changed or confirmed before sending:</p><ul>" + "".join(
+            f"<li>{escape(c.get('how', ''))}: {escape(c.get('before', ''))}</li>" if c.get("before") == c.get("after")
+            else f"<li>{escape(c.get('how', ''))}: <s>{escape(c.get('before', ''))}</s> → {escape(c.get('after', ''))}</li>"
             for c in rec["letter_changes"]) + "</ul>")
     if rec.get("letter"):
         parts.append(f"<details><summary>Letter as sent</summary><pre>{escape(rec['letter'])}</pre></details>")

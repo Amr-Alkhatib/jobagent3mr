@@ -144,21 +144,40 @@ def test_a_skipped_question_is_not_asked_again_and_the_sentence_is_rewritten(hom
 
 # ---------- 4. never sent with a gap or a claim that is not yours ----------
 
-def _send(home, monkeypatch, row):  # noqa: F811
+def _terminal(answers, asked=None):
+    """A terminal that types `answers` in order; after the last one there is no terminal (EOFError),
+    as in a background run."""
+    answers = list(answers)
+
+    def ask(prompt):
+        if asked is not None:
+            asked.append(prompt)
+        if not answers:
+            raise EOFError
+        return answers.pop(0)
+    return ask
+
+
+def _send(home, monkeypatch, row, answers=(), asked=None):  # noqa: F811
+    """Send email with Apply for me; returns the messages sent (none: it stopped)."""
     from jobagent import cli
     store = Store(load_settings(home).db_path)
     store.update(row["key"], apply_email="jobs@acme.de")
-    monkeypatch.setattr(applying, "send_email", lambda msg: pytest.fail("must not send"))
-    monkeypatch.setattr("builtins.input", _no_questions)
-    cli.main(["--home", str(home), "apply", row["key"][:8], "--send"])
+    sent = []
+    monkeypatch.setattr(applying, "send_email", lambda msg: sent.append(msg) or "smtp.example")
+    monkeypatch.setattr("jobagent.cli_apply._letter_files",
+                        lambda s, r: (letter_path(s.data_dir, r["key"]).read_text(encoding="utf-8"), None))
+    monkeypatch.setattr("builtins.input", _terminal(answers, asked))
+    cli.main(["--home", str(home), "apply", row["key"][:8], "--send", "--again"])
+    return sent
 
 
 def test_a_gap_claude_could_not_clear_is_never_sent(home, claude, monkeypatch):  # noqa: F811
     _switch_on(home)
     s, store, row, path = _job_with_letter(home, "Mein Ansprechpartner ist [TODO: Name]. Danke.")
     claude.rewrites = {"Ansprechpartner": "Mein Ansprechpartner ist [TODO: Name]."}
-    with pytest.raises(SystemExit, match=r"(?s)still has a gap.*Ansprechpartner"):
-        _send(home, monkeypatch, row)
+    with pytest.raises(SystemExit, match=r"(?s)still has a gap.*Ansprechpartner.*Apply for me on the job's card"):
+        _send(home, monkeypatch, row)                                # no terminal to ask in
     assert "[TODO: Name]" in path.read_text(encoding="utf-8")       # the letter is left as it was
 
 
@@ -176,6 +195,106 @@ def test_a_claim_claude_finds_unsupported_is_never_sent(home, claude, monkeypatc
     with pytest.raises(SystemExit, match=r"(?s)do not support.*Ich leite ein Team\..*no team lead"):
         _send(home, monkeypatch, row)
     assert "[TODO: Startdatum]" in path.read_text(encoding="utf-8")
+
+
+# ---------- a sentence that fails a check: a y/n question, then it goes on ----------
+
+def test_no_to_an_unsupported_sentence_has_it_rewritten_and_sent(home, claude, monkeypatch):  # noqa: F811
+    from jobagent import records
+    _switch_on(home)
+    s, store, row, path = _job_with_letter(home, "Ich bin ab dem [TODO: Startdatum] da. Ich leite ein Team.")
+    claude.claims = [{"sentence": "Ich leite ein Team.", "claim": "no team lead in the CV"}]
+    claude.rewrites = {"Ich leite ein Team": "Ich arbeite gern im Team."}
+    asked = []
+    sent = _send(home, monkeypatch, row, ["n"], asked)
+    assert asked == ["Is it true? [y/N] "]
+    assert sent and "Ich arbeite gern im Team." in sent[0].get_body().get_content()
+    assert "Ich leite ein Team" not in path.read_text(encoding="utf-8")
+    assert [c[0] for c in claude.calls] == ["check", "fix", "check"]    # the rewrite is checked again
+    [rec] = records.load(s.data_dir, row["key"])
+    assert {"how": "rewritten without what you said is not true", "before": "Ich leite ein Team.",
+            "after": "Ich arbeite gern im Team."} in rec["letter_changes"]
+
+
+def test_yes_keeps_the_sentence_for_this_job_and_is_not_asked_again(home, claude, monkeypatch):  # noqa: F811
+    _switch_on(home)
+    s, store, row, path = _job_with_letter(home, "Ich bin ab dem [TODO: Startdatum] da. Ich leite ein Team.")
+    claude.claims = [{"sentence": "Ich leite ein Team.", "claim": "no team lead in the CV"}]
+    assert _send(home, monkeypatch, row, ["y", "n"])                     # true; not for every letter
+    assert "Ich leite ein Team." in path.read_text(encoding="utf-8")
+    events = [e["status"] for e in Store(s.db_path).events(row["key"])]
+    assert "letter_confirmed" in events
+    facts = yaml.safe_load((home / "profile.yaml").read_text(encoding="utf-8"))["screening_facts"]
+    assert "note_1" not in facts                                         # not saved for other letters
+    # A new gap makes Claude check the letter again: it flags the sentence, you said it is true, no question
+    path.write_text(path.read_text(encoding="utf-8").replace("Ich leite", "Ab [TODO: Startdatum] geht es los. "
+                                                             "Ich leite"), encoding="utf-8")
+    calls = len(claude.calls)
+    assert _send(home, monkeypatch, row, [])
+    assert ("check" in [c[0] for c in claude.calls[calls:]]) and "Ich leite ein Team." in path.read_text(encoding="utf-8")
+
+
+def test_yes_and_save_puts_the_fact_in_your_profile_for_every_letter(home, claude, monkeypatch):  # noqa: F811
+    _switch_on(home)
+    on_site = "Ich kann zweimal pro Woche im Büro in Walldorf sein und an den anderen Tagen remote arbeiten."
+    s, store, row, path = _job_with_letter(home, f"Ich bin ab dem [TODO: Startdatum] da. {on_site}")
+    claude.claims = [{"sentence": on_site, "claim": "commute not in the profile"}]
+    assert _send(home, monkeypatch, row, ["y", "y"])
+    facts = yaml.safe_load((home / "profile.yaml").read_text(encoding="utf-8"))["screening_facts"]
+    assert facts["on_site"] == on_site                                   # saved under the fact it is about
+
+
+def test_a_general_version_you_type_is_what_gets_saved(home, claude, monkeypatch):  # noqa: F811
+    _switch_on(home)
+    s, store, row, path = _job_with_letter(home, "Ich bin ab dem [TODO: Startdatum] da. Ich leite ein Team.")
+    claude.claims = [{"sentence": "Ich leite ein Team.", "claim": "no team lead in the CV"}]
+    assert _send(home, monkeypatch, row, ["y", "Ich habe ein Studententeam von 4 Leuten geleitet"])
+    facts = yaml.safe_load((home / "profile.yaml").read_text(encoding="utf-8"))["screening_facts"]
+    assert facts["note_1"] == "Ich habe ein Studententeam von 4 Leuten geleitet"
+
+
+def test_a_number_you_say_is_right_is_kept(home, claude, monkeypatch):  # noqa: F811
+    _switch_on(home)
+    s, store, row, path = _job_with_letter(home, "Ich habe 17 Jahre Erfahrung mit Python. Danke.")
+    asked = []
+    assert _send(home, monkeypatch, row, ["y"], asked)
+    assert asked == ["Is it right? [y/N] "]
+
+
+def test_a_gap_left_over_is_filled_with_what_you_type(home, claude, monkeypatch):  # noqa: F811
+    _switch_on(home)
+    s, store, row, path = _job_with_letter(home, "Mein Ansprechpartner ist [TODO: Name]. Danke.")
+    claude.rewrites = {"Ansprechpartner": "Mein Ansprechpartner ist [TODO: Name]."}
+    sent = _send(home, monkeypatch, row, ["Frau Schmidt"])
+    assert sent and "Mein Ansprechpartner ist Frau Schmidt." in path.read_text(encoding="utf-8")
+
+
+# ---------- on-site days ----------
+
+def test_your_on_site_rule_is_worded_in_by_claude_not_pasted(home, claude, monkeypatch):  # noqa: F811
+    from jobagent import records
+    _switch_on(home)
+    s = load_settings(home)
+    gaps.save_screening_fact(s, "on_site", "Ich kann bei jedem Unternehmen in Baden-Württemberg vor Ort sein.")
+    s, store, row, path = _job_with_letter(home, "Ich bin [TODO: Präsenztage] im Büro.")
+    claude.rewrites = {"Präsenztage": "Ich bin so oft wie nötig im Büro in Walldorf."}
+    assert _send(home, monkeypatch, row, [])                             # nothing to ask
+    fix = next(items for kind, items in claude.calls if kind == "fix")
+    assert fix[0]["action"] == "fill_or_rewrite"
+    [rec] = records.load(s.data_dir, row["key"])
+    assert rec["letter_changes"][0]["how"] == "worded from your on-site days and commute"
+
+
+def test_on_site_days_the_ad_requires_are_asked_once(home, claude, monkeypatch):  # noqa: F811
+    _switch_on(home)
+    s, store, row, path = _job_with_letter(home, "Ich bin [TODO: Präsenztage] im Büro.",
+                                           description="Du bist mindestens zweimal pro Woche vor Ort in Walldorf.")
+    claude.rewrites = {"Präsenztage": "Ich bin zweimal pro Woche im Büro."}
+    asked = []
+    assert _send(home, monkeypatch, row, ["Ich kann überall in Baden-Württemberg vor Ort sein."], asked)
+    assert asked[0].startswith("The ad asks for your on-site days and commute.")
+    facts = yaml.safe_load((home / "profile.yaml").read_text(encoding="utf-8"))["screening_facts"]
+    assert facts["on_site"] == "Ich kann überall in Baden-Württemberg vor Ort sein."
 
 
 # ---------- assist never changes the letter ----------

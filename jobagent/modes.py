@@ -61,3 +61,35 @@ def may_send(settings) -> bool:
 
 ASSIST_REFUSAL = ("The apply mode is assist, so the agent never submits or sends; nothing was sent. "
                   "To let it, set `mode: apply_for_me` under `applying:` in config.yaml.")
+
+
+def upgrade_config(settings, ask=input) -> bool:
+    """Offers, in the terminal, to rewrite the old `auto_submit:` line of config.yaml as `mode:` (the
+    rest of the file, comments included, stays as it is). Returns True when it changed the file."""
+    import re
+
+    import yaml
+
+    cfg = settings.section("applying", default={}) or {}
+    if not isinstance(cfg, dict) or cfg.get("mode") is not None or "auto_submit" not in cfg:
+        return False
+    mode = APPLY_FOR_ME if cfg.get("auto_submit") is True else ASSIST
+    from .gaps import _yes
+    if _yes(ask, f"Update config.yaml to the new setting (`mode: {mode}` instead of `auto_submit`) now?",
+            default=True) is not True:
+        return False
+    path = settings.root / "config.yaml"
+    text = path.read_text(encoding="utf-8")
+    new, n = re.subn(r"(?m)^([ \t]+)auto_submit:[^\n#]*?([ \t]*(?:#[^\n]*)?)$", rf"\g<1>mode: {mode}\g<2>", text,
+                     count=1)
+    data = yaml.safe_load(new) or {}
+    if n != 1 or (data.get("applying") or {}).get("mode") != mode or "auto_submit" in (data.get("applying") or {}):
+        print("Could not change config.yaml safely; under `applying:` replace `auto_submit: ...` with "
+              f"`mode: {mode}` yourself.")
+        return False
+    path.write_text(new, encoding="utf-8")
+    applying = settings.config.setdefault("applying", {})
+    applying.pop("auto_submit", None)
+    applying["mode"] = mode
+    print(f"config.yaml now says `mode: {mode}`.")
+    return True

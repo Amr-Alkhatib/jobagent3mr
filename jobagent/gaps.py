@@ -15,8 +15,11 @@ gap and tells you. For each gap, in this order:
 
 Then the letter is checked again: no gap left, every number in it appears in your profile, CV or the
 ad, and (when anything changed) Claude lists any statement about you that your profile, screening
-facts or CV do not support. Any failure stops the application and shows the sentence. Every changed
-sentence, before and after, goes into the job's history.
+facts or CV do not support. Each sentence that fails becomes a short question in the terminal: "Is it
+true? [y/N]" (yes keeps it, and you can save it for every later letter; no has it rewritten without
+that statement), or for a gap, what goes there. Then it goes on. Without a terminal (a background run)
+it stops and shows the sentence; nothing is sent. Every changed sentence, before and after, and every
+sentence you confirmed goes into the job's history.
 
 `jobagent profile gaps` lists the facts letters have needed that you have not given, and asks for
 them in one go.
@@ -93,6 +96,7 @@ class Fact:
     hint: str                # words in a gap (or right next to it) that name this fact
     ad: str | None           # words in a job ad that ask for it
     sources: tuple[str, ...]
+    literal: bool = True     # False: a sentence of yours, not a value; Claude works it into the letter
 
 
 FACTS = (
@@ -139,6 +143,14 @@ FACTS = (
          ("profile.education.degree",)),
     Fact("phone", "phone number", "Telefonnummer", r"telefon|phone|handy|mobil", None, ("profile.phone",)),
     Fact("email", "email address", "E-Mail-Adresse", r"e-?mail", None, ("profile.email",)),
+    Fact("on_site", "on-site days and commute", "Präsenztage und Anfahrt",
+         r"vor ort|on.?site|präsenz|in the office|im büro|office days|pendel|commut|anfahrt|hybrid|homeoffice|"
+         r"home office|remote",
+         r"präsenzpflicht|(?:vor\s*ort|on.?site|im\s+büro|in\s+(?:the|our)\s+office|präsenz)[^.\n]{0,80}?"
+         r"(?:\b(?:\d|ein|zwei|drei|vier|one|two|three|four)\b\s*(?:tage?n?|days?)|zweimal|dreimal|twice|\b[23]x)|"
+         r"(?:\b(?:\d|ein|zwei|drei|vier|one|two|three|four)\b\s*(?:tage?n?|days?)|zweimal|dreimal|twice|\b[23]x)"
+         r"[^.\n]{0,80}?(?:vor\s*ort|on.?site|im\s+büro|in\s+(?:the|our)\s+office|präsenz)",
+         ("sf.on_site", "sf.on_site_days", "sf.commute"), literal=False),
 )
 BY_KEY = {f.key: f for f in FACTS}
 
@@ -343,6 +355,7 @@ def fix_letter(settings, row: dict, text: str, language: str, ask=input, drafter
     new_sentences: dict[int, str] = {}         # span index -> new sentence
     how: dict[int, list[str]] = {}
     claude_items: list[dict] = []
+    uses: dict[int, list[str]] = {}            # span index -> facts of yours Claude words into it
     for idx, (a, b) in enumerate(spans):
         inside = [g for g in gaps if a <= g.start < b]
         if not inside:
@@ -365,12 +378,12 @@ def fix_letter(settings, row: dict, text: str, language: str, ask=input, drafter
                 if answer:
                     save_screening_fact(settings, key, answer)
                     value = answer
-            if fact and value:
+            if fact and value and fact.literal:
                 pieces.append(format_value(value, language))
                 how.setdefault(idx, []).append(f"filled from your {fact.en}")
             else:
                 pieces.append(text[g.start:g.end])
-                todo.append({"hint": g.hint, "fact": fact.en if fact else ""})
+                todo.append({"hint": g.hint, "fact": fact.en if fact else "", "known": bool(fact and value)})
                 if key or g.hint:
                     _needed(mem, key or "?" + _norm(g.hint), row["key"])
             pos = g.end
@@ -378,9 +391,10 @@ def fix_letter(settings, row: dict, text: str, language: str, ask=input, drafter
         filled = "".join(pieces)
         new_sentences[idx] = filled
         if todo:
-            known = any(t["fact"] for t in todo)
+            rewrite = all(t["fact"] and not t["known"] for t in todo)
+            uses[idx] = [t["fact"] for t in todo if t["known"]]
             claude_items.append({"id": str(idx), "sentence": filled,
-                                 "action": "rewrite" if known and all(t["fact"] for t in todo) else "fill_or_rewrite",
+                                 "action": "rewrite" if rewrite else "fill_or_rewrite",
                                  "missing": [t["fact"] or t["hint"] or "unnamed" for t in todo]})
     save_memory(settings, mem)
     if claude_items:
@@ -397,7 +411,10 @@ def fix_letter(settings, row: dict, text: str, language: str, ask=input, drafter
             if item["id"] not in answers:
                 raise LetterStop(f"Claude did not rewrite this sentence, so nothing was sent:\n  {item['sentence'].strip()}")
             new_sentences[idx] = answers[item["id"]]
-            how.setdefault(idx, []).append("rewritten without: " + ", ".join(item["missing"]))
+            if uses.get(idx):
+                how.setdefault(idx, []).append("worded from your " + ", ".join(uses[idx]))
+            else:
+                how.setdefault(idx, []).append("rewritten without: " + ", ".join(item["missing"]))
     # Rebuild the letter, keeping every space and line break around the changed sentences
     out, pos, changes = [], 0, []
     for idx, (a, b) in enumerate(spans):
@@ -416,19 +433,52 @@ def fix_letter(settings, row: dict, text: str, language: str, ask=input, drafter
     return Fixed(new, changes)
 
 
-def check_letter(settings, row: dict, text: str, cv_text: str, changed: bool, drafter=None) -> None:
-    """No gap left, every number in your data or the ad, and (when the letter was changed) Claude finds
-    no statement about you that your data does not support. Raises LetterStop with the sentence."""
+@dataclass
+class Problem:
+    kind: str          # "gap", "number" or "claim"
+    sentence: str
+    why: str           # for a number: the numbers; for a claim: what is not supported
+
+
+_NO_TERMINAL = ("\nPress Apply for me on the job's card to answer this in a terminal window, or change the "
+                "sentence with Edit letter.")
+
+
+def _same(a: str, b: str) -> bool:
+    return _norm(a) == _norm(b)
+
+
+def stop_message(problems: list[Problem]) -> str:
+    kind = problems[0].kind
+    same = [p for p in problems if p.kind == kind][:5]
+    if kind == "gap":
+        return "The letter still has a gap, so nothing was sent:\n  " + "\n  ".join(p.sentence for p in same)
+    if kind == "number":
+        return ("This sentence has a number that is not in your profile, CV or the ad, so nothing was sent:\n"
+                + "\n".join(f"  {p.sentence}  ({p.why})" for p in same))
+    return ("These sentences say something about you that your profile, screening facts or CV do not support, "
+            "so nothing was sent:\n" + "\n".join(f"  {p.sentence}  ({p.why})" for p in same))
+
+
+def find_problems(settings, row: dict, text: str, cv_text: str, changed: bool, drafter=None,
+                  confirmed: set | frozenset = frozenset()) -> list[Problem]:
+    """What would stop the letter: gaps first; then numbers not in your data or the ad; then (when the
+    letter was changed) statements Claude finds unsupported. Sentences you confirmed for this job pass."""
     left = gap_sentences(text)
     if left:
-        raise LetterStop("The letter still has a gap, so nothing was sent:\n  " + "\n  ".join(s.strip() for s in left))
+        return [Problem("gap", s.strip(), "") for s in left]
     ad = row.get("description") or ""
-    numbers = unsupported_numbers(text, data_text(settings, cv_text, ad))
-    if numbers:
-        raise LetterStop("This sentence has a number that is not in your profile, CV or the ad, so nothing was "
-                         "sent:\n" + "\n".join(f"  {s}  ({n})" for n, s in numbers[:5]))
+    out: list[Problem] = []
+    for number, sentence in unsupported_numbers(text, data_text(settings, cv_text, ad)):
+        if _norm(sentence) in confirmed:
+            continue
+        hit = next((p for p in out if p.sentence == sentence), None)
+        if hit:
+            hit.why += f", {number}"
+        else:
+            out.append(Problem("number", sentence, number))
     if not changed:
-        return
+        return out
     from .claude_code import ClaudeConnectionError
     from .llm import make_drafter
     try:
@@ -436,15 +486,174 @@ def check_letter(settings, row: dict, text: str, cv_text: str, changed: bool, dr
         found = drafter.check_claims(text, ad)
     except ClaudeConnectionError as exc:
         raise LetterStop(f"Claude could not be reached to check the changed letter ({exc}). Nothing was sent.") from exc
-    if found:
-        raise LetterStop("These sentences say something about you that your profile, screening facts or CV do "
-                         "not support, so nothing was sent:\n"
-                         + "\n".join(f"  {c.get('sentence', '').strip()}  ({c.get('claim', '')})" for c in found[:5]))
+    for c in found:
+        sentence = (c.get("sentence") or "").strip()
+        if sentence and _norm(sentence) not in confirmed and not any(_same(p.sentence, sentence) for p in out):
+            out.append(Problem("claim", sentence, (c.get("claim") or "").strip()))
+    return out
+
+
+def check_letter(settings, row: dict, text: str, cv_text: str, changed: bool, drafter=None) -> None:
+    """No gap left, every number in your data or the ad, and (when the letter was changed) Claude finds
+    no statement about you that your data does not support. Raises LetterStop with the sentence."""
+    problems = find_problems(settings, row, text, cv_text, changed, drafter)
+    if problems:
+        raise LetterStop(stop_message(problems))
+
+
+# ---------- asking you about a sentence ----------
+
+def _locate(text: str, sentence: str) -> tuple[int, int] | None:
+    """Where `sentence` is in the letter (Claude may quote it with other spaces or cut a little)."""
+    at = text.find(sentence)
+    if at >= 0:
+        return at, at + len(sentence)
+    want = _norm(sentence)
+    for a, b in sentence_spans(text):
+        have = _norm(text[a:b])
+        if have == want or (len(want) > 20 and want in have):
+            return a, b
+    return None
+
+
+def _tidy(text: str) -> str:
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r" +([.,;:!?])", r"\1", text)
+    text = re.sub(r"(?m)^[ \t]+|[ \t]+$", "", text)
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
+def _yes(ask, prompt: str, default: bool = False, text_ok: bool = False):
+    """A [y/n] question. Returns True / False, the typed text (text_ok), or None without a terminal."""
+    hint = "[Y/n]" if default else "[y/N]"
+    for _ in range(3):
+        answer = _ask_once(ask, f"{prompt} {hint} ")
+        if answer is None:
+            return None
+        a = answer.strip()
+        if not a:
+            return default
+        if a.lower() in ("y", "yes", "j", "ja"):
+            return True
+        if a.lower() in ("n", "no", "nein"):
+            return False
+        if text_ok and len(a) > 3:
+            return a
+        print("  Please answer y or n.")
+    return None
+
+
+def confirmed_sentences(store, key: str) -> set:
+    """Sentences you said are true for this job (they pass the checks from then on)."""
+    try:
+        return {_norm(e["note"]) for e in store.events(key) if e["status"] == "letter_confirmed"}
+    except Exception:
+        return set()
+
+
+def _save_key(settings, sentence: str) -> str:
+    """Where a sentence you confirmed is saved: the fact it is about, if you have not given that one yet,
+    else note_1, note_2, ..."""
+    fact, key = fact_for(settings, "", sentence)
+    if fact and not fact_value(settings, fact):
+        return key
+    have = settings.profile.get("screening_facts") or {}
+    n = 1
+    while f"note_{n}" in have:
+        n += 1
+    return f"note_{n}"
+
+
+def _rewrite(settings, sentence: str, action: str, missing: list[str], language: str, drafter=None) -> str:
+    from .claude_code import ClaudeConnectionError
+    from .llm import make_drafter
+    try:
+        drafter = drafter or make_drafter(settings)
+        answers = drafter.fix_gaps([{"id": "0", "sentence": sentence, "action": action, "missing": missing}],
+                                   language)
+    except ClaudeConnectionError as exc:
+        raise LetterStop(f"Claude could not be reached to rewrite the sentence ({exc}). Nothing was sent.") from exc
+    answer = next((a for a in answers if str(a.get("id")) == "0"), None)
+    if answer is None:
+        raise LetterStop(f"Claude did not rewrite this sentence, so nothing was sent:\n  {sentence}")
+    return (answer.get("sentence") or "").strip()
+
+
+def review(settings, store, row: dict, text: str, problems: list[Problem], ask=input, drafter=None,
+           confirmed: set | None = None, changes: list | None = None) -> tuple[str, bool]:
+    """Asks you about each sentence that failed a check, in the terminal, and applies your answers.
+    Returns (the letter, whether Claude should check it again). LetterStop without a terminal."""
+    confirmed = set() if confirmed is None else confirmed
+    changes = [] if changes is None else changes
+    language = row.get("language") or "de"
+    again = False
+    print(f"\nBefore anything is sent: {len(problems)} sentence(s) in the letter need a quick answer "
+          "(Ctrl+C stops; nothing is sent).")
+    for p in problems:
+        span = _locate(text, p.sentence)
+        sentence = text[span[0]:span[1]].strip() if span else p.sentence
+        if p.kind == "gap":
+            print(f"\nThis sentence still has a gap:\n  {sentence}")
+            new = sentence
+            for g in reversed(find_gaps(sentence)):
+                answer = _ask_once(ask, f"What goes in {sentence[g.start:g.end]}? "
+                                        "([Enter] rewrites the sentence without it): ")
+                if answer is None:
+                    raise LetterStop(stop_message([p]) + _NO_TERMINAL)
+                if not answer.strip():
+                    new = None
+                    break
+                new = new[:g.start] + answer.strip() + new[g.end:]
+                fact, key = fact_for(settings, g.hint, sentence)
+                if fact and not fact_value(settings, fact) and _yes(ask, f"Save it as your {fact.en} for every "
+                                                                         "later letter?") is True:
+                    save_screening_fact(settings, key, answer.strip())
+            if new is None:
+                new = _rewrite(settings, sentence, "rewrite", [g.hint or "unnamed" for g in find_gaps(sentence)],
+                               language, drafter)
+                changes.append({"how": "rewritten without the gap (your choice)", "before": sentence, "after": new})
+                again = True
+            else:
+                changes.append({"how": "gap filled with your answer", "before": sentence, "after": new})
+        else:
+            if p.kind == "number":
+                print(f"\nThis sentence has a number that is not in your profile, CV or the ad ({p.why}):\n  {sentence}")
+                true = _yes(ask, "Is it right?")
+            else:
+                print(f"\nThis sentence says something about you that your profile, screening facts and CV don't "
+                      f"show:\n  {sentence}" + (f"\n  ({p.why})" if p.why else ""))
+                true = _yes(ask, "Is it true?")
+            if true is None:
+                raise LetterStop(stop_message([p]) + _NO_TERMINAL)
+            if true:
+                confirmed.add(_norm(sentence))
+                store.log(row["key"], "letter_confirmed", sentence)
+                changes.append({"how": "kept: you said it is true", "before": sentence, "after": sentence})
+                if p.kind == "claim":
+                    keep = _yes(ask, "Use it for every later letter too (saved to your screening facts)? "
+                                     "Or type a general version to save:", text_ok=True)
+                    if keep:
+                        key = _save_key(settings, sentence)
+                        save_screening_fact(settings, key, sentence if keep is True else keep)
+                        mem = load_memory(settings)
+                        mem["asked"][key] = "answered"
+                        save_memory(settings, mem)
+                        print(f"  Saved to screening_facts in profile.yaml as {key}.")
+                continue
+            new = _rewrite(settings, sentence, "drop_claim",
+                           [f"the number {p.why}" if p.kind == "number" else (p.why or sentence)], language, drafter)
+            changes.append({"how": "rewritten without what you said is not true", "before": sentence, "after": new})
+            again = True
+        if span:
+            text = _tidy(text[:span[0]] + new + text[span[1]:])
+        print(f"  Now: {new}" if new else "  The sentence is left out.")
+    return text, again
 
 
 def prepare(settings, store, row: dict, ask=input, drafter=None) -> Fixed:
-    """Apply for me / Send email: clears the letter's gaps, checks it, saves it and records every change
-    in the job's history. Raises LetterStop (nothing sent) with the sentence when it cannot."""
+    """Apply for me / Send email: clears the letter's gaps, checks it, asks you about any sentence that
+    fails a check, saves it and records every change in the job's history. Raises LetterStop (nothing
+    sent) with the sentence when it cannot."""
     from .digest import letter_path
     from .llm import read_cv_text
 
@@ -462,14 +671,27 @@ def prepare(settings, store, row: dict, ask=input, drafter=None) -> Fixed:
     if has_gaps(draft.get("subject", "")):
         raise LetterStop(f"The letter's subject has a gap, so nothing was sent:\n  {draft['subject']}")
     cv = read_cv_text(settings.root, settings.section("apply", "cv_pdf", default="cv/CV.pdf"))
-    check_letter(settings, row, fixed.text, cv, changed=bool(fixed.changes), drafter=drafter)
+    confirmed = confirmed_sentences(store, row["key"])
+    current, check_claims = fixed.text, bool(fixed.changes)
+    for _ in range(6):
+        problems = find_problems(settings, row, current, cv, check_claims, drafter, confirmed)
+        if not problems:
+            break
+        current, check_claims = review(settings, store, row, current, problems, ask, drafter, confirmed,
+                                       fixed.changes)
+    else:
+        raise LetterStop("The letter still did not pass its checks after six rounds of questions, so nothing "
+                         "was sent. Change it with Edit letter and try again.")
+    fixed.text = current
     if fixed.text != text:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(fixed.text, encoding="utf-8")
     for c in fixed.changes:
-        store.log(row["key"], "letter_fixed", f'{c["how"]}: "{c["before"]}" -> "{c["after"]}"')
-    if fixed.changes:
-        print(f"Fixed {len(fixed.changes)} sentence(s) in the letter (before and after: jobagent show {row['key'][:8]}).")
+        if c["before"] != c["after"]:
+            store.log(row["key"], "letter_fixed", f'{c["how"]}: "{c["before"]}" -> "{c["after"]}"')
+    edits = [c for c in fixed.changes if c["before"] != c["after"]]
+    if edits:
+        print(f"Fixed {len(edits)} sentence(s) in the letter (before and after: jobagent show {row['key'][:8]}).")
     return fixed
 
 

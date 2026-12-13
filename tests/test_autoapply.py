@@ -187,9 +187,35 @@ def test_invisible_recaptcha_badge_and_sitekey_button_need_nothing_from_you(pw, 
 
 def test_stops_when_a_required_field_stays_empty(pw, tmp_path, home):  # noqa: F811
     extra = "<label for=q>Lieblingsfarbe *</label><input id=q name=color required>"
-    res, page, ctx, asked = _run(pw, tmp_path, home, _form(extra=extra, captcha=""), answers=("q",))
-    assert res.status == "stopped" and "Lieblingsfarbe" in asked[0]
+    # [Enter] at the terminal question leaves the field for the window; then "q" skips the job
+    res, page, ctx, asked = _run(pw, tmp_path, home, _form(extra=extra, captcha=""), answers=("", "q"))
+    assert res.status == "stopped" and asked[0].startswith("Your answer") and "Lieblingsfarbe" in asked[1]
     assert "Vielen Dank" not in page.inner_text("body")
+    ctx.close()
+
+
+def test_a_required_question_is_asked_in_the_terminal_and_remembered(pw, tmp_path, home, capsys):  # noqa: F811
+    from jobagent import answers
+    extra = ("<label for=q>Wie haben Sie von uns erfahren? *</label><input id=q name=source2 required>"
+             "<label for=s>Führerschein *</label><select id=s required><option value=''>Bitte wählen</option>"
+             "<option>Ja</option><option>Nein</option></select>"
+             "<fieldset><legend>Reisebereitschaft *</legend><label><input type=radio name=r value=a required> Keine"
+             "</label><label><input type=radio name=r value=b> Bis 25 %</label></fieldset>")
+    res, page, ctx, asked = _run(pw, tmp_path, home, _form(extra=extra, captcha=""),
+                                 answers=("Messe", "y", "1", "y", "2", "n"))
+    assert res.status == "submitted"
+    out = capsys.readouterr().out
+    assert "The form asks (required): Führerschein" in out and "1) Ja" in out and "2) Nein" in out
+    assert "Bitte wählen" not in out
+    sent = {f["label"]: f["value"] for f in res.fields if f["key"] == "your_answer"}
+    assert sent == {"Wie haben Sie von uns erfahren? *": "Messe", "Führerschein *": "Ja", "Reisebereitschaft *": "Bis 25 %"}
+    kept = answers.load(load_settings(home).data_dir)
+    assert {v["answer"] for v in kept.values()} == {"Messe", "Ja"}            # "n": travel not kept
+    ctx.close()
+    # The next form with the same questions: the kept answers go in without asking, the other is asked
+    res, page, ctx, asked = _run(pw, tmp_path, home, _form(extra=extra, captcha=""), answers=("1", "n"),
+                                 name="g.html")
+    assert res.status == "submitted" and len([a for a in asked if a.startswith("Your")]) == 1
     ctx.close()
 
 
