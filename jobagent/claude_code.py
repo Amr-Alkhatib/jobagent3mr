@@ -7,7 +7,7 @@ is stored by this tool.
 Every call runs `claude -p` with:
 - no built-in tools (`--tools ""`): Claude cannot read files or run commands;
 - `--permission-mode dontAsk`: anything not explicitly allowed is denied;
-- only the listed Canva tools when the caller asks for Canva, all MCP tools denied otherwise;
+- all MCP tools denied, except the CV-in-Canva runs, which get only their own short list of Canva tools;
 - for the CV in Canva, two separate runs (see llm.Drafter.canva_cv): one copies your design and never
   sees a job ad, the other edits only that copy, with a hook that blocks any other design;
 - `--no-session-persistence`, and the content passed on stdin (not on the command line).
@@ -32,11 +32,10 @@ CANVA_COPY_TOOLS = ("search-designs", "resolve-shortlink", "copy-design", "help"
 # 2. the edit run reads, edits and exports the copy. It sees the job ad (written by strangers), but it
 #    has no way to find any other design (no search), and is never told your original's ID.
 CANVA_EDIT_TOOLS = ("read-design", "edit-design-v2", "get-export-formats", "export-design", "help")
-CANVA_TOOLS = CANVA_COPY_TOOLS + tuple(t for t in CANVA_EDIT_TOOLS if t not in CANVA_COPY_TOOLS)
 DESIGN_ID = re.compile(r"^D[A-Za-z0-9_-]{10}$")
 
 
-def canva_allowed_tools(names: tuple[str, ...] = CANVA_TOOLS) -> str:
+def canva_allowed_tools(names: tuple[str, ...]) -> str:
     return ",".join(f"mcp__{CANVA_NAME}__{name}" for name in names)
 
 
@@ -250,10 +249,11 @@ def _call(args: list[str], content: str, timeout: int) -> subprocess.CompletedPr
         raise ClaudeCodeError("Claude took too long; try again") from exc
 
 
-def ask(prompt: str, content: str, schema: dict, *, canva: bool = False, model: str = "opus",
+def ask(prompt: str, content: str, schema: dict, *, model: str = "opus",
         system: str = "", max_turns: int = 40, timeout: int = 900) -> dict:
-    """One headless Claude Code run that must return JSON matching `schema`."""
-    res = _call(_args(prompt, schema, model, system, max_turns, CANVA_TOOLS if canva else None), content, timeout)
+    """One headless Claude Code run that must return JSON matching `schema`. No tools at all: Canva
+    work goes through ask_traced with one run's own tool list (see llm.Drafter.canva_cv)."""
+    res = _call(_args(prompt, schema, model, system, max_turns, None), content, timeout)
     try:
         result = json.loads(res.stdout)
     except json.JSONDecodeError:
@@ -340,11 +340,16 @@ def reachability(timeout: float = 8) -> list[tuple[bool, str]]:
     return out
 
 
+# Locked down like every other call: no tools, no MCP tools, nothing that is not allowed
+CONNECTION_CHECK_ARGS = ["-p", "Reply with the single word OK.", "--output-format", "json", "--tools", "",
+                         "--permission-mode", "dontAsk", "--disallowedTools", "mcp__*",
+                         "--max-turns", "1", "--no-session-persistence"]
+
+
 def check_connection(timeout: int = 60) -> tuple[bool, str]:
     """One tiny request through Claude Code, as jobagent makes it, failing fast instead of retrying."""
     try:
-        res = _run(["-p", "Reply with the single word OK.", "--output-format", "json", "--tools", "",
-                    "--max-turns", "1", "--no-session-persistence"],
+        res = _run(CONNECTION_CHECK_ARGS,
                    env_extra={"CLAUDE_CODE_MAX_RETRIES": "1", "API_TIMEOUT_MS": "30000"}, timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, (f"no answer within {timeout} s. Run  claude -p \"Reply with OK\"  yourself to see "

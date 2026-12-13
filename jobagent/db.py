@@ -13,9 +13,10 @@ from .models import Job
 #   new -> filtered_out
 #   new -> scored -> drafted -> approved -> draft_saved/opened -> applied
 #        -> interview / rejected / offer / withdrawn ; skipped at review ; closed (posting gone)
+#   not_confirmed: Apply for me submitted it but saw no confirmation page (you check, then mark applied)
 STATUSES = [
     "new", "filtered_out", "scored", "drafted", "approved", "skipped",
-    "draft_saved", "opened", "applied", "interview", "offer", "rejected", "withdrawn", "closed",
+    "draft_saved", "opened", "not_confirmed", "applied", "interview", "offer", "rejected", "withdrawn", "closed",
 ]
 
 SCHEMA = """

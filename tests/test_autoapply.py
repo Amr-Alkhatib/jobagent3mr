@@ -132,12 +132,19 @@ def _form(extra="", captcha=""):
     return FORM.replace("{extra}", extra).replace("{captcha}", captcha)
 
 
-def _run(pw, tmp_path, home, html, answers=("",) * 5, name="f.html"):  # noqa: F811
+def _switch_on(home):  # noqa: F811
+    cfg = home / "config.yaml"
+    cfg.write_text(cfg.read_text().replace("mode: assist", "mode: apply_for_me"))
+
+
+def _run(pw, tmp_path, home, html, answers=("",) * 5, name="f.html", files=None, letter="", values=None):  # noqa: F811
+    _switch_on(home)
     asked = []
     it = iter(answers)
     ctx, page = page_with(pw, tmp_path, html, name)
-    res = autoapply.run(page, ctx, load_settings(home), {}, {"first_name": "Max", "last_name": "Mustermann",
-                        "email": "max@example.com"}, tmp_path / "shots", ask=lambda p: asked.append(p) or next(it))
+    values = values or {"first_name": "Max", "last_name": "Mustermann", "email": "max@example.com"}
+    res = autoapply.run(page, ctx, load_settings(home), files or {}, values, tmp_path / "shots",
+                        ask=lambda p: asked.append(p) or next(it), letter=letter)
     return res, page, ctx, asked
 
 
@@ -209,7 +216,7 @@ def test_never_clicks_a_pay_button(pw, tmp_path, home):  # noqa: F811
     ctx.close()
 
 
-# ---------- switched on only on purpose ----------
+# ---------- only in the apply_for_me mode ----------
 
 def _approved(home):  # noqa: F811
     from jobagent import pipeline
@@ -220,17 +227,15 @@ def _approved(home):  # noqa: F811
     return s, store, store.by_status("scored")[0]
 
 
-def test_sending_is_off_unless_switched_on(home):  # noqa: F811
-    from jobagent import cli
-    _, _, row = _approved(home)
+def test_assist_mode_refuses_submit_and_send_in_the_cli(home, monkeypatch):  # noqa: F811
+    from jobagent import browser, cli
+    _, store, row = _approved(home)
+    store.update(row["key"], apply_email="jobs@acme.de")
+    monkeypatch.setattr(applying, "send_email", lambda msg: pytest.fail("must not send"))
+    monkeypatch.setattr(browser, "assist", lambda *a, **k: pytest.fail("must not open the form"))
     for flag in ("--submit", "--send"):
-        with pytest.raises(SystemExit, match="auto_submit"):
-            cli.main(["--home", str(home), "apply", row["key"][:8], flag])
-
-
-def _switch_on(home):  # noqa: F811
-    cfg = home / "config.yaml"
-    cfg.write_text(cfg.read_text().replace("auto_submit: false", "auto_submit: true"))
+        with pytest.raises(SystemExit, match="assist"):
+            cli.main(["--home", str(home), "apply", row["key"][:8], flag, "--approve", "--again"])
 
 
 def test_send_email_sends_keeps_a_copy_and_marks_applied(home, monkeypatch):  # noqa: F811
@@ -277,6 +282,18 @@ def test_send_email_sends_keeps_a_copy_and_marks_applied(home, monkeypatch):  # 
     assert ("send", "jobs@acme.de") in calls and ("copy", '"Sent Items"') in calls
     after = Store(s.db_path).get(row["key"])
     assert after["status"] == "applied" and after["follow_up_at"]
+    # The record keeps the full message as it was sent
+    import email as email_lib
+    from pathlib import Path
+
+    from jobagent import records
+    recs = records.load(s.data_dir, row["key"])
+    assert [r["kind"] for r in recs] == ["email"] and recs[0]["to"] == "jobs@acme.de" and recs[0]["mode"] == "apply_for_me"
+    from email import policy
+    sent = email_lib.message_from_bytes(Path(recs[0]["_path"]).with_name(recs[0]["eml"]).read_bytes(),
+                                        policy=policy.default)
+    assert sent["To"] == "jobs@acme.de" and "Sehr geehrte Damen und Herren" in sent.get_body().get_content()
+    assert "Message as sent" in "\n".join(records.lines(recs[0]))
 
 
 def test_a_letter_with_gaps_is_never_sent(home, monkeypatch):  # noqa: F811
@@ -296,4 +313,6 @@ def test_page_offers_apply_for_me_only_when_switched_on(home):  # noqa: F811
     s, store, _ = _approved(home)
     off = render_digest(store, s.data_dir, token="t")
     on = render_digest(store, s.data_dir, token="t", auto=True)
-    assert "act('submit'" not in off and ">Apply for me</button>" in on and "confirm(" in on
+    assert 'data-action="submit"' not in off and ">Apply for me</button>" in on and 'data-action="submit"' in on
+    from jobagent.digest import script_text
+    assert "confirm(SENDS[action])" in script_text()        # the page asks before anything is sent

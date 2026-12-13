@@ -1,18 +1,23 @@
 """Browser assistant for company career portals, running on THIS computer only.
 
 What it does, in a visible browser window you can watch and take over at any time:
-- logs in with an account saved in your OS credential store, or (after you confirm in
-  the terminal) creates a new account with a generated password that is saved first;
-- fetches the sign-up verification code/link from your TUM mailbox;
+- logs in with an account saved in your OS credential store, or creates a new account with a
+  generated password that is saved first (in assist mode only after you confirm in the terminal);
+- fetches the sign-up verification code or link from your mailbox, only from the portal's own sender;
 - fills every form field it can match from profile.yaml and uploads your CV and letter,
   using what it knows about common career sites (sites.py);
 - keeps a screenshot of every page it filled, next to the job's letter.
 
-What it never does:
-- in "fill" mode (Open and fill form): click a button that submits or sends an application;
-  sending is done only by autoapply.py, after you pressed "Apply for me" and switched
-  `applying.auto_submit` on;
-- tick or solve a CAPTCHA, pay for anything, or touch LinkedIn/Indeed/StepStone/XING;
+What it does depends on the apply mode (modes.py, `applying.mode` in config.yaml):
+- assist ("Open and fill form"): it fills and stops. The click guard below refuses every button that
+  applies, submits, sends or pays, it ticks no box, and you submit the form yourself.
+- apply_for_me ("Apply for me", after you pressed it on one job): autoapply.py may also click the
+  form's open, apply, next and submit buttons and tick required privacy and terms boxes, and keeps a
+  record of what it sent. It stops and asks you whenever it cannot do a step safely.
+
+What it never does, in any mode:
+- click a button that pays, tick or solve a CAPTCHA, or touch LinkedIn/Indeed/StepStone/XING;
+- tick an optional box (newsletter, talent pool, other positions, longer data retention);
 - type into hidden "robots only" fields, or replace a file that is already attached;
 - open a verification link that is not on the portal's own site;
 - listen on a network port or accept commands from anywhere but your own terminal.
@@ -138,8 +143,17 @@ _NAME_KEYS = {"first_name", "last_name", "full_name"}
 FILE_PATTERNS = [
     ("enrollment_file", r"immatrikul|immatrikulations|studienbescheinigung|enrol+ment|certificate of enrol|student status|studierendenstatus|einschreibung"),
     ("cover_letter_file", r"cover|anschreiben|motivation"),
-    ("cv_file", r"resume|résumé|\bcv\b|lebenslauf|curriculum"),
+    ("cv_file", r"resume|résumé|\bcv\b|lebenslauf|curriculum|bewerbungsunterlagen|application\s+documents"),
 ]
+# Values that are not from your profile, CV or screening facts but a default: typed, but they count as
+# a guess (Apply for me then never ticks a "my answers are true and complete" box on that page).
+GUESSED_DEFAULTS = {"source"}
+
+
+def guessed_keys(profile: dict) -> set[str]:
+    """Keys whose value is a default guess, unless profile.yaml's form_data sets them."""
+    own = {k for k, v in (profile.get("form_data") or {}).items() if v not in (None, "")}
+    return GUESSED_DEFAULTS - own
 
 
 # Traps for bots ("leave this empty") and helper uploads that would overwrite what was typed
@@ -172,7 +186,7 @@ def _match_field(desc: dict) -> str | None:
         for key, pat in FILE_PATTERNS:
             if re.search(pat, text):
                 return key
-        return "cv_file"
+        return "any_file"   # a file field we cannot name: the CV in assist mode, nothing in Apply for me
     if ftype == "password":
         return "password_confirm" if re.search(FIELD_PATTERNS[0][1], text) else "password"
     ac = (desc.get("autocomplete") or "").lower().split()
@@ -265,7 +279,7 @@ DESCRIBE_JS = r"""
       placeholder: el.placeholder || '', aria: el.getAttribute('aria-label') || '',
       autocomplete: el.getAttribute('autocomplete') || '', label: (label||'').trim().slice(0, 120),
       value: el.type === 'file' ? '' : (el.value || ''), files: el.type === 'file' ? el.files.length : 0,
-      required: el.required});
+      accept: el.type === 'file' ? (el.accept || '') : '', required: el.required});
   }
   return out;
 }
@@ -305,11 +319,17 @@ def _site_cv(page, site, files: dict[str, Path], uploaded: set) -> str:
 
 
 def fill_page(page, values: dict[str, str], files: dict[str, Path], uploaded: set | None = None,
-              site=None) -> list[str]:
+              site=None, typed: list | None = None, guess_files: bool = True,
+              problems: list | None = None) -> list[str]:
     """Fill empty fields we can match. Returns a list of 'label -> key' lines.
     `uploaded` remembers file fields already filled in this session, so pressing Enter again never
-    replaces a file (yours or ours). `site` (sites.py) says where this career site takes the CV."""
+    replaces a file (yours or ours). `site` (sites.py) says where this career site takes the CV.
+    `typed` gets one {"label", "key", "value"} per field filled (the record of what was sent; password
+    fields are never filled here). With guess_files off, a file field it cannot name gets nothing.
+    `problems` gets a line for each file the form would not take (wrong file type)."""
     filled = []
+    typed = [] if typed is None else typed
+    problems = [] if problems is None else problems
     uploaded = set() if uploaded is None else uploaded
     if site is None:
         from .sites import for_url
@@ -317,6 +337,7 @@ def fill_page(page, values: dict[str, str], files: dict[str, Path], uploaded: se
     note = _site_cv(page, site, files, uploaded)
     if note:
         filled.append(note)
+        typed.append({"label": "CV", "key": "cv_file", "value": files["cv_file"].name, "file": True})
     site_cv_done = ("site-cv", page.url.split("?")[0]) in uploaded
     for frame in _frames(page):
         try:
@@ -331,14 +352,24 @@ def fill_page(page, values: dict[str, str], files: dict[str, Path], uploaded: se
             label = d["label"] or d["name"] or d["placeholder"] or d["id"]
             try:
                 if d["type"] == "file":
+                    if key == "any_file":
+                        if not guess_files:
+                            continue
+                        key = "cv_file"
                     slot = (urlparse(page.url).path, d["name"] or d["id"] or label, key)
                     if d.get("files") or slot in uploaded or (key == "cv_file" and site_cv_done):
                         continue  # a file is already there: never replace it
                     path = files.get(key) or (files.get("cv_file") if key == "cover_letter_file" else None)
                     if path and path.exists():
+                        from .formcheck import file_accepts
+                        if not file_accepts(d.get("accept") or "", path):
+                            problems.append(f"{label[:60]}: the form takes {d['accept']} files only, "
+                                            f"and {path.name} is not one")
+                            continue
                         loc.set_input_files(str(path))
                         uploaded.add(slot)
                         filled.append(f"{label[:40]} -> {path.name}")
+                        typed.append({"label": label[:120], "key": key, "value": path.name, "file": True})
                     continue
                 if d["value"]:
                     continue  # never overwrite what is already there
@@ -350,9 +381,11 @@ def fill_page(page, values: dict[str, str], files: dict[str, Path], uploaded: se
                     if pick:
                         loc.select_option(label=pick)
                         filled.append(f"{label[:40]} -> {pick}")
+                        typed.append({"label": label[:120], "key": key, "value": pick})
                     continue
                 loc.fill(value)
                 filled.append(f"{label[:40]} -> {key}")
+                typed.append({"label": label[:120], "key": key, "value": value})
             except Exception as exc:
                 log.info("Could not fill %s: %s", label, exc)
     return filled
@@ -419,19 +452,37 @@ def login(page, domain: str, account: dict) -> None:
         print("Filled your login. Click the sign-in button yourself.")
 
 
-def signup(page, context, domain: str, profile: dict, ask=input) -> None:
+def signup(page, context, domain: str, profile: dict, ask=input, auto: bool = False,
+           consent: bool = True) -> list[str]:
+    """Creates a portal account with a generated password (saved in the credential store before
+    anything is sent). In assist mode it asks first and you tick the boxes; with auto (Apply for me)
+    it does not ask, and ticks only required privacy/terms boxes (when `consent`). Returns the ticked texts."""
     email_addr = profile.get("email", "")
-    ok = ask(f"Create a new account on {domain} with {email_addr}? [y/N] ").strip().lower()
-    if ok != "y":
-        print("Not creating an account.")
-        return
+    if not auto:
+        ok = ask(f"Create a new account on {domain} with {email_addr}? [y/N] ").strip().lower()
+        if ok != "y":
+            print("Not creating an account.")
+            return []
+    else:
+        print(f"Creating an account on {domain} with {email_addr}.")
     password = vault.new_password()
     vault.save_portal_account(domain, email_addr, password)  # saved before anything is sent
     values = form_values(profile)
     fill_page(page, values, {})
     _fill_credentials(page, email_addr, password, confirm=True)
-    print("Filled the sign-up form. The password is saved in your Windows Credential Manager.")
-    ask("Read and tick the terms/privacy boxes yourself if you agree, then press Enter here... ")
+    print("Filled the sign-up form. The password is saved in your credential store.")
+    ticked: list[str] = []
+    if auto:
+        from .autoapply import tick_required_consent, unticked_required
+        ticked = tick_required_consent(page) if consent else []
+        for label in ticked:
+            print(f"  ticked (required): {label[:110]}")
+        left = unticked_required(page)
+        if left:
+            ask("These required boxes are not ticked: " + "; ".join(t[:80] for t in left[:5]) +
+                "\nTick them yourself in the window if they are right, then press Enter here... ")
+    else:
+        ask("Read and tick the terms/privacy boxes yourself if you agree, then press Enter here... ")
     started = datetime.now(timezone.utc).replace(tzinfo=None)
     btn = _button(page, SIGNUP_CLICK, near=page.locator("input[type=password]:visible").first)
     if btn:
@@ -463,26 +514,32 @@ def signup(page, context, domain: str, profile: dict, ask=input) -> None:
                 print("Entered the verification code. Click the confirm button yourself.")
         else:
             print(f"Verification code: {found['code']} (type it in, I could not find the box).")
+    return ticked
 
 
-def handle_auth(page, context, profile: dict, ask=input) -> None:
+def handle_auth(page, context, profile: dict, ask=input, auto: bool = False, consent: bool = True) -> list[str]:
+    """Signs in with the saved account, or creates one. With auto (Apply for me) a new account is
+    created without asking. Returns the consent texts ticked on the way (Apply for me only)."""
     domain = (urlparse(page.url).hostname or "").lower().removeprefix("www.")
     state = auth_state(page)
     if state == "none":
-        return
+        return []
     account = vault.portal_account(domain)
     if state == "login" and account:
         print(f"Logging in to {domain} with your saved account.")
         login(page, domain, account)
-        return
+        return []
     if state == "signup":
-        signup(page, context, domain, profile, ask)
-        return
-    choice = ask(f"{domain} asks you to sign in. [e]xisting account / [c]reate account / [s]kip: ").strip().lower()
+        return signup(page, context, domain, profile, ask, auto=auto, consent=consent)
+    if auto:
+        print(f"{domain} asks you to sign in and there is no saved account for it: creating one.")
+        choice = "c"
+    else:
+        choice = ask(f"{domain} asks you to sign in. [e]xisting account / [c]reate account / [s]kip: ").strip().lower()
     if choice == "e":
         import getpass
         username = ask("Username or email: ").strip() or profile.get("email", "")
-        password = getpass.getpass("Password (saved to Credential Manager, never to files): ")
+        password = getpass.getpass("Password (saved to your credential store, never to files): ")
         vault.save_portal_account(domain, username, password)
         login(page, domain, {"username": username, "password": password})
     elif choice == "c":
@@ -494,7 +551,8 @@ def handle_auth(page, context, profile: dict, ask=input) -> None:
                 page.wait_for_timeout(1500)
             except ClickRefused as exc:
                 ask(f"{exc} Open the sign-up form yourself, then press Enter here... ")
-        signup(page, context, domain, profile, ask)
+        return signup(page, context, domain, profile, ask, auto=auto, consent=consent)
+    return []
 
 
 def browser_context(playwright, profile_dir: Path, channel: str = "msedge"):
@@ -509,11 +567,12 @@ def browser_context(playwright, profile_dir: Path, channel: str = "msedge"):
 
 
 def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bool = False,
-           values_extra: dict[str, str] | None = None, shots: Path | None = None, submit: bool = False):
+           values_extra: dict[str, str] | None = None, shots: Path | None = None, submit: bool = False,
+           letter: str = ""):
     """Opens `url` in the agent's browser and fills the application form there. With wait_first, it
     waits until you have clicked your way to the form (from a job ad or a search) before filling.
-    Screenshots of each filled page go to `shots`. With submit (Apply for me), autoapply.py fills
-    and sends the form and the result is returned."""
+    Screenshots of each filled page go to `shots`. With submit (Apply for me, never in assist mode),
+    autoapply.py fills and submits the form and the result, with its record, is returned."""
     if is_board_link(url):
         raise RuntimeError("The browser assistant does not automate LinkedIn, Indeed, StepStone or XING.")
     try:
@@ -544,13 +603,13 @@ def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bo
         if submit:
             from . import autoapply
             try:
-                result = autoapply.run(page, context, settings, files, values, shots, ask)
+                result = autoapply.run(page, context, settings, files, values, shots, ask, letter=letter)
                 if result.status != "submitted":
                     ask(f"{result.detail} The window stays open so you can check it; press [Enter] to close it... ")
             finally:
                 context.close()
             return result
-        from .autoapply import shoot
+        from .formcheck import shoot, todo_after_fill
         while True:
             if is_board_link(page.url):
                 print("That page is on LinkedIn, Indeed, StepStone or XING: the agent never fills forms there. "
@@ -560,13 +619,15 @@ def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bo
                     handle_auth(page, context, settings.profile, ask)
                     filled = fill_page(page, values, files, uploaded)
                     print(f"Filled {len(filled)} field(s):" + "".join(f"\n  {f}" for f in filled))
+                    for line in todo_after_fill(page):   # captcha showing, required fields still empty
+                        print(line)
                     shot = shoot(page, shots, "filled")
                     if shot:
                         print(f"Screenshot of the filled page: {shot}")
                 except ClickRefused as exc:
                     print(exc)
             print("Check every field and fix anything wrong. Consent boxes, CAPTCHAs and the final "
-                  "submit are yours in this mode (\"Apply for me\" sends it for you).")
+                  "submit are yours here (Assist: the agent never submits).")
             cmd = ask("[Enter] fill again (e.g. after you clicked Next)  [q] finish: ").strip().lower()
             if cmd == "q":
                 break

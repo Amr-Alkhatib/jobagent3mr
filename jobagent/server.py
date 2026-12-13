@@ -8,8 +8,14 @@ Safety, in order of the checks below:
   browser cannot click the buttons for you, and DNS-rebinding tricks are refused.
 - The page can only name one of a few fixed actions and a job id from your database. It never
   sends a command line, and nothing it sends reaches a shell.
+- The page runs no inline script: its JavaScript is one fixed file served from here, and the
+  Content-Security-Policy allows scripts only from this server.
 - It stops when you close the terminal or press Ctrl+C.
-Applying still works as before: it saves email drafts or fills forms, and you send or submit.
+Applying depends on the apply mode (`applying.mode` in config.yaml, see modes.py):
+- assist: the page saves email drafts and fills forms, and you send or submit yourself. It has no
+  "Apply for me" or "Send email" button, and a request for either is refused here, before anything runs.
+- apply_for_me: "Apply for me" and "Send email" submit or send the application for one job, after the
+  page asked "are you sure?". `jobagent apply` checks the mode again and keeps a record of what was sent.
 
 Letters are written in the background (LetterQueue), so the page opens at once and fills in.
 """
@@ -26,6 +32,7 @@ import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import modes
 from .config import Settings
 from .db import Store
 from .digest import render_card, render_digest
@@ -34,6 +41,8 @@ log = logging.getLogger("jobagent.server")
 
 ID = re.compile(r"^[0-9a-f]{6,16}$")
 MARKS = {"interview", "offer", "rejected", "withdrawn"}
+MAX_BODY = 4096   # every action is a few dozen bytes of JSON
+MAX_DRAIN = 1 << 20   # a larger body than MAX_BODY is still read (and dropped) up to this size
 
 # action -> (jobagent arguments, needs a job id, runs in its own terminal window)
 # Actions that ask questions or take long get their own window, so you can answer there.
@@ -45,7 +54,7 @@ ACTIONS: dict[str, tuple[list[str], bool, bool]] = {
     "apply": (["apply", "{id}", "--approve"], True, False),
     "open": (["apply", "{id}", "--open", "--approve"], True, False),
     "assist": (["apply", "{id}", "--assist", "--approve"], True, True),
-    # Only offered when applying.auto_submit is on (cmd_apply checks it again)
+    # Only in the apply_for_me mode: refused below in assist mode, and cmd_apply checks it again
     "submit": (["apply", "{id}", "--submit"], True, True),
     "send": (["apply", "{id}", "--send"], True, False),
     "tailor": (["cv", "tailor", "{id}"], True, True),
@@ -56,6 +65,10 @@ ACTIONS: dict[str, tuple[list[str], bool, bool]] = {
     "status": (["status"], False, False),
     "run": (["run", "--no-open"], False, True),
 }
+
+
+# Actions that submit or send an application for you
+SENDING = {"submit", "send"}
 
 
 def build_command(action: str, job_id: str = "", status: str = "") -> tuple[list[str], bool]:
@@ -161,8 +174,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; "
                          "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
@@ -179,6 +193,10 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._token_ok(self.headers.get("X-Jobagent-Token")):
                 return self._json(403, {"error": "Refused"})
             return self._json(200, self.server.letters.state())
+        if self._host_ok() and url.path == "/static/digest.js":
+            # Fixed code, no data in it: needs no key, only this server's own address
+            from .digest import script_text
+            return self._send(200, script_text().encode("utf-8"), "text/javascript; charset=utf-8")
         if self._host_ok() and url.path == "/card":
             if not self._token_ok(self.headers.get("X-Jobagent-Token")):
                 return self._send(403, b"Refused", "text/plain")
@@ -187,7 +205,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(400, b"Bad job id", "text/plain")
             try:
                 html = render_card(self.server._store(), self.server.settings.data_dir, job_id,
-                                   auto=self.server.auto_submit)
+                                   auto=self.server.sending_on)
             except SystemExit:
                 html = ""
             return self._send(200 if html else 404, html.encode("utf-8"), "text/html; charset=utf-8")
@@ -198,21 +216,40 @@ class _Handler(BaseHTTPRequestHandler):
         html = self.server.page()
         self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
+    def _read_body(self) -> bytes | None:
+        """The request body, read before any answer: on Windows, closing a connection with unread data
+        resets it, and the client may never see the refusal. None when it is too large to accept."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > MAX_BODY:
+            if length <= MAX_DRAIN:
+                self.rfile.read(length)        # read and thrown away, so the refusal arrives
+            else:
+                self.close_connection = True   # far too large to read: the connection ends here
+            return None
+        return self.rfile.read(length) if length > 0 else b""
+
     def do_POST(self):  # noqa: N802
+        body = self._read_body()
         if self.path != "/action" or not self._host_ok():
             return self._json(404, {"error": "Not found"})
         if not self._origin_ok() or not self._token_ok(self.headers.get("X-Jobagent-Token")):
             return self._json(403, {"error": "Refused"})
         if not self.headers.get("Content-Type", "").startswith("application/json"):
             return self._json(415, {"error": "Refused"})
+        if body is None:
+            return self._json(413, {"error": "Too large"})
         try:
-            length = min(int(self.headers.get("Content-Length") or 0), 4096)
-            data = json.loads(self.rfile.read(length) or b"{}")
+            data = json.loads(body or b"{}")
             if data.get("action") == "draft":   # handled here, in the background: no command at all
                 return self._draft(str(data.get("id", "")))
+            if str(data.get("action", "")) in SENDING and not self.server.sending_on:
+                return self._json(403, {"error": modes.ASSIST_REFUSAL})
             args, own_window = build_command(str(data.get("action", "")), str(data.get("id", "")),
                                              str(data.get("status", "")))
-        except (ValueError, json.JSONDecodeError) as exc:
+        except (ValueError, json.JSONDecodeError, AttributeError) as exc:
             return self._json(400, {"error": str(exc)})
         output = self.server.run(args, own_window)
         status = self.server.status_of(str(data.get("id", "")))
@@ -254,12 +291,12 @@ class DigestServer(ThreadingHTTPServer):
         return Store(self.settings.db_path)
 
     @property
-    def auto_submit(self) -> bool:
-        """"Apply for me" / "Send email" buttons only when applying.auto_submit is on in config.yaml."""
-        return bool((self.settings.section("applying", default={}) or {}).get("auto_submit", False))
+    def sending_on(self) -> bool:
+        """"Apply for me" / "Send email" only in the apply_for_me mode (modes.py)."""
+        return modes.may_send(self.settings)
 
     def page(self) -> str:
-        return render_digest(self._store(), self.settings.data_dir, None, token=self.token, auto=self.auto_submit)
+        return render_digest(self._store(), self.settings.data_dir, None, token=self.token, auto=self.sending_on)
 
     def status_of(self, job_id: str) -> str:
         if not ID.match(job_id or ""):

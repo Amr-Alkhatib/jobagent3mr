@@ -5,6 +5,7 @@ from datetime import date
 from html import escape
 from pathlib import Path
 
+from . import records
 from .db import Store
 from .referral import is_referral_flag
 from .textutil import host_of, web_url
@@ -30,80 +31,15 @@ border-radius:10px;padding:.8rem 1rem;font:13px/1.45 ui-monospace,Consolas,monos
 .filters input[type=search]{font:inherit;padding:.3rem .6rem;border:1px solid #c9c9c9;border-radius:7px;min-width:16rem}
 .filters select{font:inherit;padding:.25rem .4rem;border-radius:7px;border:1px solid #c9c9c9}
 #progress{display:none;background:#e8f0fe;border:1px solid #b6cbf5;border-radius:8px;padding:.5rem .8rem;margin:.4rem 0}
+.record{background:#f3f7ff;border-radius:8px;padding:.3rem .7rem}.record table{font-size:.85rem}
 .dstate{font-size:.85rem;color:#1a4fb8;margin-left:.3rem}.how{margin:.6rem 0 0;font-size:.9rem}.ready{display:inline-block;font-size:.8rem;padding:0 .5rem;border-radius:6px;background:#e3f6e8;color:#1e7a35;margin-left:.4rem;font-weight:600}.card.fresh{box-shadow:0 0 0 3px #8fd19e}
 """
 
-# Shown on every digest (also the static file): filter the list without a server
-FILTER_SCRIPT = """
-function applyFilter(){
-  const cards=[...document.querySelectorAll('.card[data-score]')];
-  const q=document.getElementById('q').value.toLowerCase().trim(), min=+document.getElementById('min').value;
-  const letter=document.getElementById('fl').checked, ref=document.getElementById('fr').checked;
-  let n=0;
-  cards.forEach(c=>{const ok=(!q||c.dataset.q.includes(q))&&(+c.dataset.score>=min)&&(!letter||c.dataset.letter==='1')&&(!ref||c.dataset.ref==='1');
-    c.style.display=ok?'':'none'; if(ok)n++;});
-  document.getElementById('count').textContent=n+' of '+cards.length+' jobs shown';
-}
-['q','min','fl','fr'].forEach(id=>{const el=document.getElementById(id); if(el){el.addEventListener('input',applyFilter);el.addEventListener('change',applyFilter);}});
-applyFilter();
-"""
+SCRIPT = Path(__file__).resolve().parent / "static" / "digest.js"
 
-# Buttons shown in the interactive page (jobagent serve). Each maps to a fixed command on the
-# server side; the page can only name an action and a job id, never a command line.
-ACTION_SCRIPT = """
-const TOKEN = %s;
-const log = document.getElementById('log');
-function show(text){ log.style.display='block'; log.textContent=''; const x=document.createElement('span'); x.className='x'; x.textContent='✕'; x.onclick=()=>{log.style.display='none'}; log.appendChild(x); log.appendChild(document.createTextNode(text)); }
-const SENDS = {submit: 'Send this application for you? The agent fills the form and submits it. At a captcha it waits for you to tick it.',
-               send: 'Send this application email now?'};
-async function act(action, id, extra){
-  if (SENDS[action] && !confirm(SENDS[action])) return;
-  const btns = document.querySelectorAll('button'); btns.forEach(b=>b.disabled=true);
-  show('Running ' + action + (id ? ' ' + id : '') + ' ...');
-  try{
-    const r = await fetch('/action', {method:'POST', headers:{'Content-Type':'application/json','X-Jobagent-Token':TOKEN},
-                                     body: JSON.stringify(Object.assign({action:action, id:id||''}, extra||{}))});
-    const data = await r.json();
-    show(data.output || data.error || 'Done.');
-    if (action==='draft') poll();
-    if (data.status && id){ const st=document.querySelector('#s-'+id); if(st) st.textContent=data.status; }
-  }catch(e){ show('The local server stopped. Start it again with: jobagent serve'); }
-  btns.forEach(b=>b.disabled=false);
-}
-let polling=false; const shown=new Set();
-document.querySelectorAll('.card .ready').forEach(e=>{ const c=e.closest('.card'); if(c) shown.add(c.id); });
-function setD(k,t){ const el=document.getElementById('d-'+k); if(el) el.textContent=t; }
-async function showCard(k){
-  try{
-    const r=await fetch('/card?id='+encodeURIComponent(k),{headers:{'X-Jobagent-Token':TOKEN}});
-    if(!r.ok) return;
-    const old=document.getElementById(k); if(!old) return;
-    const box=document.createElement('div'); box.innerHTML=await r.text();
-    const card=box.firstElementChild; if(card){ old.replaceWith(card); card.classList.add('fresh'); applyFilter(); }
-  }catch(e){}
-}
-async function poll(){
-  if(polling) return; polling=true;
-  try{
-    while(true){
-      const r=await fetch('/progress',{headers:{'X-Jobagent-Token':TOKEN}}); const p=await r.json();
-      const busy=p.waiting.length+(p.current?1:0), el=document.getElementById('progress');
-      let t=busy?('Generating motivation letters: '+p.done.length+' ready, '+busy+' still to write (about a minute each). '
-                  +'You can keep working; finished letters appear on their cards.')
-               :(p.done.length?(p.done.length+' new letter(s) ready, marked "Letter ready" on their cards.'):'');
-      if(p.stopped) t='Letter writing stopped: '+p.stopped;
-      el.textContent=t; el.style.display=t?'block':'none';
-      p.waiting.forEach(k=>setD(k,'Letter: waiting in line')); if(p.current) setD(p.current,'Letter: writing...');
-      for (const k of p.done){ if(!shown.has(k)){ shown.add(k); await showCard(k); } }
-      Object.entries(p.failed).forEach(([k,m])=>setD(k,'Letter failed: '+m));
-      if(!busy) break;
-      await new Promise(res=>setTimeout(res,4000));
-    }
-  }catch(e){}
-  polling=false;
-}
-poll();
-"""
+
+def script_text() -> str:
+    return SCRIPT.read_text(encoding="utf-8")
 
 
 def letter_path(data_dir: Path, key: str) -> Path:
@@ -126,7 +62,7 @@ def write_letter_files(data_dir: Path, row: dict) -> Path | None:
 
 def _apply_buttons(row: dict, auto: bool = False) -> tuple[list[tuple[str, str, str]], str]:
     """(label, action, tooltip) for each way to apply to this job, best first, and a one-line hint.
-    With auto (applying.auto_submit), "Apply for me" / "Send email" come first."""
+    With auto (the apply_for_me mode, modes.py), "Apply for me" / "Send email" come first."""
     from .apply import apply_target
 
     _, kind = apply_target(row)
@@ -167,12 +103,27 @@ def _apply_buttons(row: dict, auto: bool = False) -> tuple[list[tuple[str, str, 
     return out, hint
 
 
+# Applied already (or submitted without a confirmation): the card shows what was sent, not apply buttons
+DONE = ("not_confirmed", "applied", "interview", "offer", "rejected", "withdrawn")
+
+
+def _mark_select(key: str) -> str:
+    return (f'<select data-mark="{key}" aria-label="Mark as">'
+            '<option value="">Mark as...</option><option>interview</option><option>offer</option>'
+            '<option>rejected</option><option>withdrawn</option></select>')
+
+
 def _buttons(row: dict, auto: bool = False) -> str:
     key = row["key"][:8]
 
     def b(label: str, action: str, cls: str = "", title: str = "") -> str:
-        return (f'<button class="{cls}" title="{escape(title)}" onclick="act(\'{action}\',\'{key}\')">'
+        return (f'<button class="{cls}" title="{escape(title)}" data-action="{action}" data-id="{key}">'
                 f"{escape(label)}</button>")
+
+    if row["status"] in DONE:
+        out = [b("Mark applied", "applied", "main", "You checked it went through; sets a follow-up reminder")
+               ] if row["status"] == "not_confirmed" else []
+        return f'<div class="actions">{"".join(out)}{_mark_select(key)}</div>'
 
     applies, hint = _apply_buttons(row, auto)
     has_letter = bool(row.get("draft"))
@@ -188,9 +139,7 @@ def _buttons(row: dict, auto: bool = False) -> str:
     out += [b("Tailor CV", "tailor", title="Claude (and Canva) make a CV copy for this job, in a terminal window"),
             b("Mark applied", "applied", title="After you submitted it; sets a follow-up reminder"),
             b("Skip", "skip", title="Not interested")]
-    out.append(f'<select onchange="if(this.value){{act(\'mark\',\'{key}\',{{status:this.value}});this.value=\'\'}}">'
-               '<option value="">Mark as...</option><option>interview</option><option>offer</option>'
-               '<option>rejected</option><option>withdrawn</option></select>')
+    out.append(_mark_select(key))
     return f'<p class="meta how">How to apply: {hint}</p><div class="actions">{"".join(out)}</div>'
 
 
@@ -235,8 +184,12 @@ def _card(row: dict, data_dir: Path, interactive: bool = False, auto: bool = Fal
         parts.append(f"<details><summary>Screening answers</summary>{qa}</details>")
         if draft.get("missing_info"):
             parts.append(f"<p><b>Fill in before sending:</b> {escape('; '.join(draft['missing_info']))}</p>")
+    parts += [records.html(rec) for rec in records.load(data_dir, row["key"])]   # what the agent sent
     if interactive:
         parts.append(f"<p>{link_html}</p>{_buttons(row, auto)}</div>")
+        return "".join(parts)
+    if row["status"] in DONE:
+        parts.append(f"<p>{link_html}</p><p class='meta'>Details: <code>jobagent show {key}</code></p></div>")
         return "".join(parts)
     applies, _ = _apply_buttons(row)
     cmds = {"apply": "jobagent apply {k}", "assist": "jobagent apply {k} --assist", "open": "jobagent apply {k} --open"}
@@ -263,7 +216,10 @@ def render_digest(store: Store, data_dir: Path, size: int | None = None, token: 
     rows = store.by_status("drafted", "scored")
     if size:
         rows = rows[:size]
-    busy = store.by_status("approved", "opened", "draft_saved") if interactive else []
+    busy = store.by_status("approved", "opened", "draft_saved", "not_confirmed") if interactive else []
+    # Sent by the agent: the newest 20 applied jobs that have a record
+    sent = [r for r in store.by_status("applied") if records.load(data_dir, r["key"])]
+    sent = sorted(sent, key=lambda r: r.get("applied_at") or "", reverse=True)[:20]
     for row in rows + busy:
         write_letter_files(data_dir, row)
     follow = store.due_follow_ups()
@@ -277,9 +233,9 @@ def render_digest(store: Store, data_dir: Path, size: int | None = None, token: 
                    " For clickable buttons run <code>jobagent serve</code>.") + "</p>")
     body.append("<div class='sticky'>")
     if interactive:
-        body.append("<div class='bar'><button onclick='location.reload()'>Refresh</button>"
-                    "<button onclick=\"act('run','')\">Search for new jobs</button>"
-                    "<button onclick=\"act('status','')\">Status</button>"
+        body.append("<div class='bar'><button data-action='reload'>Refresh</button>"
+                    "<button data-action='run'>Search for new jobs</button>"
+                    "<button data-action='status'>Status</button>"
                     "<span class='meta'>Keep the terminal that opened this page running while you use it. "
                     "</span></div>")
     body.append("<div class='filters'><input type='search' id='q' placeholder='Search title, company, city'>"
@@ -294,7 +250,7 @@ def render_digest(store: Store, data_dir: Path, size: int | None = None, token: 
     if follow:
         def fu(r: dict) -> str:
             k = r["key"][:8]
-            act = (f"<button onclick=\"act('followup','{k}')\">Prepare follow-up</button>" if interactive
+            act = (f"<button data-action='followup' data-id='{k}'>Prepare follow-up</button>" if interactive
                    else f"<code>jobagent followup {k}</code>")
             return f"<li>{escape(r['title'])} at {escape(r.get('company') or '')} (applied {r['applied_at'][:10]}) {act}</li>"
         body.append(f"<div class='card'><b>Follow-ups due</b><ul>{''.join(fu(r) for r in follow)}</ul></div>")
@@ -303,13 +259,20 @@ def render_digest(store: Store, data_dir: Path, size: int | None = None, token: 
         body += [_card(r, data_dir, interactive, auto) for r in busy]
         body.append("<h2>New for you</h2>")
     body += [_card(r, data_dir, interactive, auto) for r in rows] or ["<p>No new matching jobs today.</p>"]
-    script = f"<script>{FILTER_SCRIPT}</script>"
+    if sent:
+        body.append("<h2>Sent by the agent</h2>")
+        body += [_card(r, data_dir, interactive, auto) for r in sent]
     if interactive:
-        import json
+        # Served page: the script is a file from the same server, and the key sits on <body>
         body.append("<div id='log'></div>")
-        script += f"<script>{ACTION_SCRIPT % json.dumps(token)}</script>"
+        script = "<script src='/static/digest.js'></script>"
+        token_attr = f" data-token='{escape(token)}'"
+    else:
+        script = f"<script>{script_text()}</script>"   # the static file has no server and no buttons
+        token_attr = ""
     return (f"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='referrer' content='no-referrer'>"
-            f"<title>Job digest {today}</title><style>{CSS}</style></head><body>{''.join(body)}{script}</body></html>")
+            f"<title>Job digest {today}</title><style>{CSS}</style></head><body{token_attr}>{''.join(body)}{script}"
+            "</body></html>")
 
 
 def build_digest(store: Store, data_dir: Path, size: int | None = None) -> Path:

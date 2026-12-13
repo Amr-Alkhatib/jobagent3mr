@@ -106,7 +106,8 @@ def has_placeholders(text: str) -> bool:
 
 def send_email(msg: EmailMessage) -> str:
     """Sends the application email with SMTP (STARTTLS) and keeps a copy in your Sent folder.
-    Called only for "Send email" / `jobagent apply <id> --send`, with applying.auto_submit on."""
+    Called only for "Send email" / `jobagent apply <id> --send`, in the apply_for_me mode (modes.py),
+    after the [TODO] check; `jobagent apply` keeps the message as sent (.eml) in the job's record."""
     import smtplib
     import ssl
 

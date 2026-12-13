@@ -131,12 +131,14 @@ def test_code_from_a_stranger_is_ignored(monkeypatch):
     assert mailcodes.from_imap("careers.acme.de", since, timeout=0.2, poll=0) is None
 
 
-def test_tum_password_only_on_a_tum_page():
-    ok = mailcodes.is_tum_login_page
-    assert ok("https://mail.tum.de/owa/auth/logon.aspx") and ok("https://login.tum.de/x") and ok("https://xmail.mwn.de/")
-    for bad in ("http://mail.tum.de/", "https://mail.tum.de.evil.example/", "https://evil.example/?mail.tum.de",
-                "https://evil-tum.de/", "https://login.microsoftonline.com/"):
-        assert not ok(bad), bad
+def test_codes_are_only_read_over_imap_with_the_sender_check(monkeypatch):
+    """No webmail fallback: a webmail list shows names, not checked senders. Without IMAP, you type it."""
+    assert not hasattr(mailcodes, "from_webmail") and not hasattr(mailcodes, "is_tum_login_page")
+    monkeypatch.setattr(mailcodes, "from_imap", lambda *a, **k: None)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    since = datetime.now(timezone.utc).replace(tzinfo=None)
+    context = object()   # a browser context that must not be touched
+    assert mailcodes.wait_for_verification(context, "careers.acme.de", since, timeout=0) == {"code": None, "link": None}
 
 
 # ---------- job-alert emails ----------
