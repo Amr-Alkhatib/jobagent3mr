@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import answers, modes
+from .deepdom import deep
 from . import sites as sites_mod
 from .apply import has_placeholders, is_board_link
 # What the page shows (captcha, empty required fields, payment, language, confirmation) and the
@@ -69,20 +70,20 @@ NOT_CONSENT = re.compile(r"newsletter|talent\s*-?\s*pool|talentpool|future\s+(po
                          r"marketing|werbung|\bjob\s*alerts?\b|stellenalarm|keep\s+me\s+(informed|updated)|"
                          r"informiert\s+(werden|halten)|aufbewahr\w*\s+.{0,40}(länger|monate)|longer\s+than", re.I)
 
-_CHECKBOXES_JS = r"""
+_CHECKBOXES_JS = deep(r"""
 () => {
   const out = [];
   let i = 0;
   const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-  document.querySelectorAll('[data-jobagent-cb]').forEach(e => e.removeAttribute('data-jobagent-cb'));
-  for (const el of document.querySelectorAll('input[type=checkbox], [role=checkbox]')) {
+  deepAll('[data-jobagent-cb]').forEach(e => e.removeAttribute('data-jobagent-cb'));
+  for (const el of deepAll('input[type=checkbox], [role=checkbox]')) {
     const native = el.tagName === 'INPUT';
     const box = native ? el : el;
     let label = '';
-    if (native && el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) label = l.innerText; }
+    if (native && el.id) { const l = labelFor(el); if (l) label = l.innerText; }
     if (!label) { const l = el.closest('label'); if (l) label = l.innerText; }
     if (!label && el.getAttribute('aria-labelledby')) label = el.getAttribute('aria-labelledby').split(' ')
-        .map(id => (document.getElementById(id) || {}).innerText || '').join(' ');
+        .map(id => (byId(el, id) || {}).innerText || '').join(' ');
     if (!label) label = el.getAttribute('aria-label') || (el.parentElement ? el.parentElement.innerText : '');
     const shown = vis(box) || (label && el.closest('label') && vis(el.closest('label')));
     if (!shown) continue;
@@ -94,29 +95,37 @@ _CHECKBOXES_JS = r"""
   }
   return out;
 }
-"""
+""")
 
-_BUTTONS_JS = r"""
+_BUTTONS_JS = deep(r"""
 () => {
   const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
-  const filled = document.querySelectorAll('[data-jobagent]').length;
+  const marked = deepAll('[data-jobagent]');
+  const filled = marked.length;
+  const inside = (el, form) => {   // in the form, also from inside a web component's shadow root
+    for (let e = el; e; e = e.getRootNode().host) if (form.contains(e)) return true;
+    return false;
+  };
   const out = [];
   let i = 0;
-  document.querySelectorAll('[data-jobagent-bt]').forEach(e => e.removeAttribute('data-jobagent-bt'));
-  for (const el of document.querySelectorAll('button, input[type=submit], a[role=button], a')) {
+  deepAll('[data-jobagent-bt]').forEach(e => e.removeAttribute('data-jobagent-bt'));
+  for (const el of deepAll('button, input[type=submit], a[role=button], a')) {
     if (!vis(el)) continue;
-    const text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+    let text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+    const host = el.getRootNode().host;   // a web component's button shows its host's text
+    if (!text && host) text = (host.innerText || host.getAttribute('aria-label') || '').trim();
+    text = text.replace(/\s+/g, ' ');
     if (!text || text.length > 60) continue;
-    const form = el.closest('form');
+    const form = el.closest('form') || (host ? host.closest('form') : null);
     const idx = 'bt' + (i++);
     el.setAttribute('data-jobagent-bt', idx);
     out.push({idx, text, tag: el.tagName.toLowerCase(), type: (el.type || '').toLowerCase(),
               disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
-              inForm: !!form, formFields: form ? form.querySelectorAll('[data-jobagent]').length : 0, pageFields: filled});
+              inForm: !!form, formFields: form ? marked.filter(f => inside(f, form)).length : 0, pageFields: filled});
   }
   return out;
 }
-"""
+""")
 
 
 @dataclass
@@ -176,11 +185,24 @@ def is_truth_box(label: str) -> bool:
     return bool(TRUTH.search(label or ""))
 
 
+def _in_frames(page, script: str) -> list[dict]:
+    """Runs a marking script in the page and each of its frames; every result keeps its frame, so the
+    element it marked is found again there."""
+    from .formcheck import _frames
+    out = []
+    for frame in _frames(page):
+        try:
+            found = frame.evaluate(script)
+        except Exception:
+            continue
+        for item in found:
+            item["frame"] = frame
+            out.append(item)
+    return out
+
+
 def _boxes(page) -> list[dict]:
-    try:
-        return page.evaluate(_CHECKBOXES_JS)
-    except Exception:
-        return []
+    return _in_frames(page, _CHECKBOXES_JS)
 
 
 def unticked_required(page, truth: bool | None = None) -> list[str]:
@@ -197,7 +219,7 @@ def tick_required_consent(page, truth: bool = False) -> list[str]:
             continue
         if is_truth_box(b["label"]) and not truth:
             continue
-        loc = page.locator(f'[data-jobagent-cb="{b["idx"]}"]')
+        loc = b["frame"].locator(f'[data-jobagent-cb="{b["idx"]}"]')
         try:
             if b["native"]:
                 loc.check(timeout=3000)
@@ -214,10 +236,7 @@ def tick_required_consent(page, truth: bool = False) -> list[str]:
 
 
 def _buttons(page) -> list[dict]:
-    try:
-        return page.evaluate(_BUTTONS_JS)
-    except Exception:
-        return []
+    return _in_frames(page, _BUTTONS_JS)
 
 
 def _site_button(page, selector: str):
@@ -243,7 +262,7 @@ def find_submit(page, site):
         if b["disabled"] or PAY.search(b["text"]) or not SUBMIT_TEXT.match(b["text"]):
             continue
         if (b["inForm"] and b["formFields"] >= 2) or (not b["inForm"] and b["pageFields"] >= 3 and b["tag"] != "a"):
-            return page.locator(f'[data-jobagent-bt="{b["idx"]}"]')
+            return b["frame"].locator(f'[data-jobagent-bt="{b["idx"]}"]')
     return None
 
 
@@ -255,7 +274,7 @@ def find_next(page, site):
             return loc
     for b in _buttons(page):
         if not b["disabled"] and NEXT_TEXT.match(b["text"]) and not PAY.search(b["text"]):
-            return page.locator(f'[data-jobagent-bt="{b["idx"]}"]')
+            return b["frame"].locator(f'[data-jobagent-bt="{b["idx"]}"]')
     return None
 
 
@@ -267,7 +286,7 @@ def open_form(page, site) -> bool:
             return False  # the form is already here
         for b in _buttons(page):
             if not b["disabled"] and OPEN_TEXT.match(b["text"]) and not PAY.search(b["text"]):
-                loc = page.locator(f'[data-jobagent-bt="{b["idx"]}"]')
+                loc = b["frame"].locator(f'[data-jobagent-bt="{b["idx"]}"]')
                 break
     if loc is None:
         return False
@@ -282,14 +301,14 @@ def open_form(page, site) -> bool:
 
 def _error_showing(page) -> str:
     try:
-        return page.evaluate(r"""() => {
+        return page.evaluate(deep(r"""() => {
           const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-          const bad = [...document.querySelectorAll('[aria-invalid=true]')].filter(vis);
+          const bad = [...deepAll('[aria-invalid=true]')].filter(vis);
           if (bad.length) return 'invalid: ' + (bad[0].name || bad[0].id || 'a field');
-          const alerts = [...document.querySelectorAll('[role=alert], .error, .errors, .invalid-feedback, .field-error')]
+          const alerts = [...deepAll('[role=alert], .error, .errors, .invalid-feedback, .field-error')]
             .filter(el => vis(el) && (el.innerText || '').trim().length > 2);
           return alerts.length ? (alerts[0].innerText || '').trim().slice(0, 160) : '';
-        }""")
+        }"""))
     except Exception:
         return ""
 
