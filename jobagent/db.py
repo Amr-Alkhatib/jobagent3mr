@@ -157,6 +157,11 @@ class Store:
     def events(self, key: str) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM events WHERE key=? ORDER BY id", (key,)).fetchall()
 
+    def log(self, key: str, kind: str, note: str) -> None:
+        """A history line that is not a status change (e.g. "letter_fixed": a sentence before and after)."""
+        self._event(key, kind, note)
+        self.conn.commit()
+
     def _event(self, key: str, status: str, note: str = "") -> None:
         self.conn.execute(
             "INSERT INTO events (key, at, status, note) VALUES (?,?,?,?)", (key, now_iso(), status, note)

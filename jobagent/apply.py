@@ -100,8 +100,9 @@ def smtp_settings() -> tuple[str, int, str, str]:
 
 
 def has_placeholders(text: str) -> bool:
-    """A letter that still has [TODO: ...] or [...] gaps is never sent."""
-    return bool(re.search(r"\[\s*(todo|tbd|xxx|\.\.\.|…)|\btodo\b", text or "", re.I))
+    """A letter that still has [TODO: ...] or [...] gaps (or a bare TODO) is never sent (gaps.py)."""
+    from .gaps import has_gaps
+    return has_gaps(text)
 
 
 def send_email(msg: EmailMessage) -> str:
