@@ -32,6 +32,7 @@ include = ["jobagent*"]
 
 [tool.setuptools.package-data]
 "jobagent.data" = ["*.txt"]
+"jobagent" = ["static/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

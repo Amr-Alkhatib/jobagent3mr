@@ -54,7 +54,7 @@ def test_page_needs_the_key_and_has_buttons(running):
     assert _req(base)[0] == 403
     assert _req(base + "?t=wrong")[0] == 403
     code, html = _req(srv.url)
-    assert code == 200 and "act('assist'" in html and "Search for new jobs" in html
+    assert code == 200 and 'data-action="assist"' in html and "Search for new jobs" in html
     assert 'rel="noreferrer noopener"' in html
 
 
@@ -71,6 +71,7 @@ def test_actions_need_key_origin_and_json(running):
     assert _req(url, body, {k: v for k, v in good.items() if k != "Origin"})[0] == 403
     assert _req(url, body, {**good, "Content-Type": "text/plain"})[0] == 415
     assert _req(url, json.dumps({"action": "approve", "id": "x & calc"}).encode(), good)[0] == 400
+    assert _req(url, b'{"action": "approve", "pad": "' + b"x" * 5000 + b'"}', good)[0] == 413
     assert calls == []
 
     code, out = _req(url, body, good)
@@ -100,7 +101,7 @@ def test_page_lists_every_passed_job_with_filters(running):
     pipeline.filter_and_score(srv.settings, store)
     code, html = _req(srv.url)
     assert html.count('class="card" id=') == len(store.by_status("scored", "drafted")) >= 32
-    assert "id='q'" in html and "applyFilter" in html and "act('draft'" in html
+    assert "id='q'" in html and "/static/digest.js" in html and 'data-action="draft"' in html
     assert html.count(">Generate motivation letter</button>") == html.count('class="card" id=')   # one per job
 
 
@@ -143,3 +144,60 @@ def test_no_letters_are_written_unless_asked(running):
     assert pipeline.draft_top(srv.settings, store) == 0
     srv.settings.config["scoring"]["auto_letters"] = 1
     assert len(pipeline.draft_candidates(srv.settings, store)) == 1
+
+
+def test_page_runs_no_inline_script(running):
+    """The CSP allows scripts only from this server; the page has no inline script or handler."""
+    import re
+    srv, _, _ = running
+    req = urllib.request.Request(srv.url)
+    with urllib.request.urlopen(req, timeout=5) as r:
+        csp = r.headers["Content-Security-Policy"]
+        html = r.read().decode()
+        assert r.headers["X-Content-Type-Options"] == "nosniff"
+    assert "script-src 'self'" in csp and "unsafe-inline' ;" not in csp and "script-src 'unsafe-inline'" not in csp
+    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html)              # every script has a src
+    assert not re.search(r"\son[a-z]+=", html)                               # no onclick= / onchange=
+    base = srv.url.split("?")[0]
+    code, js = _req(base + "static/digest.js")
+    assert code == 200 and "applyFilter" in js and "document.body.dataset.token" in js
+    assert srv.token not in js                                                # the key is never in the file
+
+
+def test_script_file_needs_this_servers_own_host(running):
+    srv, _, _ = running
+    port = srv.server_address[1]
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/static/digest.js", headers={"Host": f"evil.example:{port}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            code = r.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+    assert code == 404
+
+
+def test_buttons_work_from_the_script_file(running, tmp_path):
+    """The page's buttons still reach the server with the key, now through the served script file."""
+    sync = pytest.importorskip("playwright.sync_api")
+    srv, calls, store = running
+    with sync.sync_playwright() as p:
+        browser = None
+        for channel in ("msedge", "chrome", None):
+            try:
+                browser = p.chromium.launch(channel=channel, headless=True) if channel else p.chromium.launch(headless=True)
+                break
+            except Exception:
+                continue
+        if browser is None:
+            pytest.skip("No local browser for this test")
+        page = browser.new_page()
+        errors = []
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        page.goto(srv.url)
+        key = store.by_status("scored")[0]["key"][:8]
+        page.click(f'button[data-action="skip"][data-id="{key}"]')
+        page.wait_for_function("document.getElementById('log').textContent.length > 0")
+        page.fill("#q", "zzzz-no-such-job")
+        assert "0 of" in page.inner_text("#count")
+        browser.close()
+    assert ["skip", key] in calls and not [e for e in errors if "Content Security Policy" in e]

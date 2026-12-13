@@ -69,11 +69,6 @@ def cmd_login(s, args):
             guess = next((n for n in names if n.lower() in ("entwürfe", "drafts")), None)
             print(f"Note: no folder named {drafts!r}. Your folders: {', '.join(names[:15])}"
                   + (f"\nSet IMAP_DRAFTS_FOLDER={guess} in .env" if guess else ""))
-    elif args.service == "tum":
-        if not os.environ.get("TUM_ID"):
-            print("Also put TUM_ID=<your TUM ID, e.g. ab12cde> in .env")
-        vault.ask_and_store("TUM_PASSWORD")
-        print("Saved to the credential store.")
     elif args.service in ("adzuna", "jooble"):
         names = ["ADZUNA_APP_ID", "ADZUNA_APP_KEY"] if args.service == "adzuna" else ["JOOBLE_API_KEY"]
         for name in names:
@@ -87,9 +82,9 @@ def cmd_login(s, args):
         name = args.service.upper()
         if name not in vault.KNOWN:
             import difflib
-            close = difflib.get_close_matches(name, list(vault.KNOWN) + ["ADZUNA", "JOOBLE", "CLAUDE", "MAIL", "TUM"], n=1)
+            close = difflib.get_close_matches(name, list(vault.KNOWN) + ["ADZUNA", "JOOBLE", "CLAUDE", "MAIL"], n=1)
             raise SystemExit(f"Unknown name {args.service!r}." + (f" Did you mean: jobagent login {close[0].lower()}" if close else "")
-                             + "\nKnown: claude, canva, mail, tum, adzuna, jooble")
+                             + "\nKnown: claude, canva, mail, adzuna, jooble")
         vault.ask_and_store(name, vault.KNOWN.get(name, name))
         print(f"Saved {name} to the credential store.")
 
@@ -122,9 +117,19 @@ def cmd_doctor(s, args):
         state = claude_code.canva_state()
         line(state == "connected", f"Canva MCP: {state} (use_canva: {s.section('use_canva', default=True)})")
     line(bool(vault.get("IMAP_PASSWORD")) and bool(vault.get("IMAP_USER")), "Mailbox sign-in (jobagent login mail)")
+    from . import modes
+    mode = modes.configured(s)
+    line(True, f"Apply mode: {mode} (" + ("the agent fills forms and saves drafts; you submit and send"
+                                          if mode == modes.ASSIST else
+                                          "Apply for me and Send email submit or send one job when you press them") + ")")
     from .sources.boards import check_keys
     for ok, text in check_keys():
         line(ok, text)
+    for name in ("ANTHROPIC_API_KEY", "IMAP_PASSWORD", "ADZUNA_APP_KEY", "JOOBLE_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        vault.get(name)   # notes secrets that sit in .env
+    for name in sorted(vault.IGNORED_IN_DOTENV):
+        line(False, f"{name} is in .env, where secrets are ignored. Store it with `jobagent login` "
+                    "(it goes to the credential store) and delete the line from .env")
     from .config import DOTENV_IGNORED
     for n, text in DOTENV_IGNORED:
         what = ("It looks like a Claude token: remove it from .env and run `jobagent login claude --token`, "
@@ -142,6 +147,9 @@ def cmd_secrets(s, args):
     if args.action == "list":
         for name, hint in vault.KNOWN.items():
             print(f"{'set    ' if vault.get(name) else 'not set'}  {name:<18} {hint}")
+        for name, hint in vault.LEGACY.items():
+            if vault.get(name):
+                print(f"old      {name:<18} {hint}")
         for d in vault.portal_domains():
             print(f"account  {d}")
     elif args.action == "forget":

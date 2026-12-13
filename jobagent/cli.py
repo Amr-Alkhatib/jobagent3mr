@@ -23,6 +23,8 @@ from .pipeline import collect_all, draft_candidates, draft_top, filter_and_score
 
 
 def cmd_run(s, args):
+    from . import modes
+    modes.effective(s)   # says once if autopilot is set: it is not built yet, so this run applies to nothing
     store = _store(s)
     jobs = collect_all(s)
     new = store_jobs(store, jobs)
@@ -144,6 +146,12 @@ def cmd_show(s, args):
     print("\nHistory:")
     for e in store.events(r["key"]):
         print(f"  {e['at']}  {e['status']}  {e['note'] or ''}")
+    from . import records
+    recs = records.load(s.data_dir, r["key"])
+    if recs:
+        print("\nSent by the agent:")
+        for rec in recs:
+            print("\n".join(records.lines(rec)))
 
 
 def cmd_approve(s, args):
@@ -277,14 +285,17 @@ def main(argv: list[str] | None = None) -> None:
     sp = sub.add_parser("skip", help="Skip a job")
     sp.add_argument("id")
     sp.add_argument("--note")
-    sp = sub.add_parser("apply", help="Save an email draft, fill the form, or (with auto_submit on) send it")
+    sp = sub.add_parser("apply", help="Save an email draft, fill the form, or (apply_for_me mode) submit or send it")
     sp.add_argument("id")
     sp.add_argument("--assist", "--prefill", dest="assist", action="store_true",
                     help="Browser assistant: log in/sign up and fill the portal form (you submit)")
     sp.add_argument("--submit", action="store_true",
-                    help="Apply for me: fill the portal form and send it (needs applying.auto_submit: true)")
+                    help="Apply for me: fill the portal form and submit it (needs applying.mode: apply_for_me)")
     sp.add_argument("--send", action="store_true",
-                    help="Send the email application now (needs applying.auto_submit: true)")
+                    help="Send the email application now (needs applying.mode: apply_for_me)")
+    sp.add_argument("--again", action="store_true",
+                    help="Submit or send even though you already applied to this job (or the same company "
+                         "and title in the last 6 months)")
     sp.add_argument("--open", action="store_true", help="Open the link even if there is an email address")
     sp.add_argument("--approve", action="store_true", help="Approve it now if you have not yet (the page's apply buttons do this)")
     sp = sub.add_parser("mark", help="Record what happened")
@@ -304,7 +315,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("doctor", help="Check sign-ins and settings")
     sp = sub.add_parser("canva", help="Prompt for a Canva-designed letter via Claude's Canva connector")
     sp.add_argument("id")
-    sp = sub.add_parser("login", help="Sign in once: claude (also connects Canva), canva, mail, tum, adzuna (id and key), jooble")
+    sp = sub.add_parser("login", help="Sign in once: claude (also connects Canva), canva, mail, adzuna (id and key), jooble")
     sp.add_argument("service")
     sp.add_argument("--api-key", action="store_true", help="Use an API key even if the ant CLI is installed")
     sp.add_argument("--reset", action="store_true", help="mail: ask for the username and password again")
@@ -325,7 +336,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         globals()[f"cmd_{args.cmd}"](settings, args)
     except KeyboardInterrupt:
-        raise SystemExit("\nStopped. Nothing was sent or submitted.") from None
+        raise SystemExit("\nStopped (Ctrl+C). Nothing more is sent; what was already sent is in jobagent show <id>.") from None
 
 
 if __name__ == "__main__":

@@ -143,13 +143,20 @@ apply:
   enrollment_pdf: cv/Enrollment_Certificate.pdf
   follow_up_days: 7
 
-# Sending applications for you: the "Apply for me" and "Send email" buttons
+# What the agent may send for you
 applying:
-  # true: the page offers "Apply for me" (fills the company's form and submits it) and "Send email".
-  # The agent never solves captchas: it waits until you have ticked them yourself.
-  auto_submit: false
-  # When sending, tick required privacy / terms / "my answers are true" boxes. Optional boxes
-  # (newsletter, talent pool, other positions) are never ticked. Every ticked box is logged.
+  # assist: it fills forms and saves email drafts; you check them and click submit or send yourself.
+  # apply_for_me: on a job you choose, "Apply for me" fills the company's form and submits it, and
+  #   "Send email" sends the email application (each asks "are you sure?" first). It stops and asks
+  #   you at a captcha, a required field it cannot fill, a payment, a page it does not understand or a
+  #   page that is not in German or English, and keeps a record of everything it sent
+  #   (jobagent show <id>). It never applies twice to the same job unless you pass --again.
+  # autopilot: not built yet; works like apply_for_me (the scheduled run applies to nothing).
+  # (The old `auto_submit: true` still works and means apply_for_me.)
+  mode: assist
+  # apply_for_me: tick required privacy / terms boxes, and "my answers are true and complete" boxes
+  # when every required answer on that page came from your profile, CV or you. Optional boxes
+  # (newsletter, talent pool, other positions, longer data retention) are never ticked.
   accept_required_consent: true
 
 # Before the digest opens: one quick request per posting on Lever, Greenhouse, Workday, Ashby,

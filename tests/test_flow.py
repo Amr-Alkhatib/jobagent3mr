@@ -188,7 +188,7 @@ def test_where_the_form_assistant_starts_and_which_buttons_show():
     url, kind = apply_target(li)
     assert kind == "search" and url.startswith("https://duckduckgo.com/?q=Rheinmetall+Werkstudent+IT+Karriere")
     html = _buttons(li)
-    assert "Find on company site and fill" in html and "act('assist','aaaaaaaa')" in html and "Open ad" in html
+    assert "Find on company site and fill" in html and 'data-action="assist" data-id="aaaaaaaa"' in html and "Open ad" in html
     both = {**li, "extra_urls": ["https://www.arbeitsagentur.de/jobsuche/jobdetail/x",
                                  "https://jobs.smartrecruiters.com/BoschGroup/1"]}
     assert apply_target(both) == ("https://jobs.smartrecruiters.com/BoschGroup/1", "company")

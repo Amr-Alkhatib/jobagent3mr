@@ -277,12 +277,12 @@ class Drafter:
             profile=yaml.safe_dump(profile, allow_unicode=True, sort_keys=False), cv=cv_text, example=example
         )
 
-    def _ask(self, user: str, schema: dict, effort: str | None = None, canva: bool = False) -> dict:
-        if canva or self.backend == "claude_code":
+    def _ask(self, user: str, schema: dict, effort: str | None = None) -> dict:
+        if self.backend == "claude_code":
             from . import claude_code
             return claude_code.ask(
                 "Do the task in the input and return the result in the required JSON format.",
-                f"{self.system}\n\n<task>\n{user}\n</task>", schema, canva=canva, model=self.cc_model,
+                f"{self.system}\n\n<task>\n{user}\n</task>", schema, model=self.cc_model,
             )
         response = self.client.beta.messages.create(
             model=self.model,
