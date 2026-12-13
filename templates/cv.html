@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>$title</title>
+<style>
+  @page { size: A4; margin: 16mm 18mm; }
+  body { font-family: "Times New Roman", Times, "Liberation Serif", serif; font-size: 10.5pt; line-height: 1.25; color: #000; margin: 0; }
+  h1 { font-size: 20pt; margin: 0; }
+  .contact { margin: 2pt 0 8pt; }
+  h2 { font-size: 11pt; text-transform: uppercase; letter-spacing: .5pt; border-bottom: 1px solid #000; margin: 10pt 0 4pt; padding-bottom: 1pt; }
+  .entry { margin: 0 0 6pt; page-break-inside: avoid; }
+  .row { display: flex; justify-content: space-between; gap: 10pt; }
+  .row b { font-weight: bold; }
+  .sub { font-style: italic; }
+  ul { margin: 2pt 0 0 14pt; padding: 0; }
+  li { margin: 0 0 1pt; text-align: justify; }
+  p { margin: 0 0 4pt; text-align: justify; }
+</style>
+</head>
+<body>
+  <h1>$name</h1>
+  <div class="contact">$contact</div>
+  $sections
+</body>
+</html>

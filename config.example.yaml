@@ -1,0 +1,143 @@
+# Copy to config.yaml and adjust. config.yaml is git-ignored.
+
+search:
+  # Search terms sent to the job APIs (each term is one query, keep it short)
+  queries: ["Werkstudent", "Working Student", "Tutor", "Studentische Hilfskraft"]
+  # Each search runs for every city (with radius_km around it); remote jobs are searched separately
+  locations: ["Heilbronn", "Mannheim", "Stuttgart", "Karlsruhe"]
+  radius_km: 25
+  max_age_days: 7
+
+filters:
+  # A job passes only if its title or text contains one of these (case-insensitive)
+  role_keywords:
+    - werkstudent
+    - werkstudentin
+    - working student
+    - studentische hilfskraft
+    - studentische aushilfe
+    - hiwi
+    - tutor
+    - tutorin
+    - nachhilfe
+    - student assistant
+    - teaching assistant
+    - werkstudium
+    - werkstudierende
+    - werkstudententätigkeit
+    - student job
+    - studentenjob
+    - studentische mitarbeit
+    - research assistant
+  # Internships pass too when include_internships is true (scored a bit lower, and flagged)
+  include_internships: true
+  internship_keywords: [praktikum, praktikant, praktikantin, pflichtpraktikum, intern, internship]
+  # Heilbronn area (best location score): any town within home_radius_km of home_city,
+  # plus the names in local_places. Distances use a built-in list of German towns.
+  home_city: Heilbronn
+  home_radius_km: 30
+  local_places: [heilbronn, neckarsulm, bad friedrichshall, weinsberg, flein, talheim, leingarten, lauffen, eppingen, bad wimpfen, obersulm, untergruppenbach]
+  # Other cities you accept for onsite work (slightly lower location score than Heilbronn)
+  onsite_cities: [mannheim, stuttgart, karlsruhe]
+  # Towns this close to an onsite city count too (Walldorf, Böblingen, Fellbach, Bruchsal ...)
+  onsite_radius_km: 25
+  allow_remote: true
+  max_hours_per_week: 20
+  # Jobs whose title contains any of these are dropped
+  exclude_title_keywords: [senior, lead, "head of", ausbildung, vollzeit, full-time, "full time"]
+  # Fluent German requirement: "flag" (keep, warn) or "reject"
+  fluent_german: flag
+
+# Companies where you can ask someone for a referral.
+# Jobs there get `boost` extra points and a green "ask for a referral before you apply" reminder
+# in the digest. Their remote or hybrid jobs pass the location filter anywhere in Germany
+# (onsite-only jobs still need to be near your home or onsite cities).
+#   match:       words that identify the company in a job's employer name
+#   exclude:     employer names that contain a match word but are another company
+#   referrer:    leave empty until someone has referred you; then the letter mentions them.
+# Cover letters never mention a partnership between the company and your university.
+referral_companies:
+  boost: 10
+  remote_or_hybrid_anywhere_in_germany: true
+  companies: []
+  # companies:
+  #   - name: Example
+  #     match: [example]
+  #     referrer: ""
+
+scoring:
+  # The digest shows every job that passed. Motivation letters are written when you press
+  # "Generate motivation letter" on a job. Set auto_letters to a number (e.g. 5) to also have
+  # the best jobs written automatically after each search.
+  auto_letters: 0
+  # auto_letters only picks jobs at or above this score (the button works on any job)
+  min_score_for_draft: 40
+
+sources:
+  arbeitsagentur:
+    enabled: true
+    # Endpoint documented by bundesAPI (github.com/bundesAPI/jobsuche-api)
+    search_path: /pc/v6/jobs
+    details_path: /pc/v4/jobdetails
+    # 1 = Arbeit, 34 = Praktikum/Trainee (most Werkstudent ads are listed there)
+    angebotsart: [1, 34]
+    page_size: 100
+    max_detail_requests: 60
+    delay_seconds: 1.0
+  arbeitnow:
+    enabled: true
+    pages: 3
+  adzuna:
+    enabled: true      # needs ADZUNA_APP_ID / ADZUNA_APP_KEY in .env
+  jooble:
+    enabled: true      # needs JOOBLE_API_KEY in .env
+  # Company career feeds. Find the board name in the company's job URL:
+  #   boards.greenhouse.io/<name>, jobs.lever.co/<name>, <name>.jobs.personio.de
+  greenhouse: []
+  lever: []
+  personio: []
+  # SmartRecruiters (jobs.smartrecruiters.com/<Company>/...): Bosch has many working-student
+  # jobs around Stuttgart and in Abstatt near Heilbronn. Add other companies the same way.
+  smartrecruiters:
+    enabled: true
+    companies: [BoschGroup]
+    queries: [werkstudent, working student, praktikum]
+    # Full ads are fetched only for student jobs near you, remote, or at a referral company
+    max_details: 80
+  # Pinpoint career sites (https://<site>/postings.json), e.g. careers.osapiens.com
+  pinpoint:
+    enabled: true
+    sites: []
+  email_alerts:
+    enabled: true      # needs IMAP_* in .env
+    days_back: 2
+
+# Canva for your CV.
+#   true  (default): `jobagent cv polish` / `cv tailor` always work on your Canva CV design
+#                    through Claude + Canva's MCP server (on a copy, never the original).
+#   false: Canva is not used, unless your --prompt mentions Canva; then the agent uses it
+#          for that run and asks whether to switch this back to true.
+use_canva: true
+# Canva link or exact title of your CV design. Empty: Claude searches for "CV"/"Lebenslauf".
+canva_cv_design: ""
+
+llm:
+  # claude_code (default): uses Claude Code on this computer with your Claude plan, one sign-in
+  # api: uses the Claude API with a key (jobagent login claude --api-key)
+  backend: claude_code
+  claude_code_model: opus
+  model: claude-opus-5-5     # for backend: api
+  effort: medium             # for backend: api
+  # "auto" picks the job ad's language; or force "de" / "en"
+  letter_language: auto
+
+browser:
+  # The agent's own browser window. "msedge" (built into Windows) or "chrome" need no download;
+  # "chromium" needs `playwright install chromium`. Its profile lives in data/browser-profile.
+  channel: msedge
+
+apply:
+  cv_pdf: cv/CV.pdf
+  # Uploaded only to form fields that ask for it, attached to emails only when the ad asks
+  enrollment_pdf: cv/Enrollment_Certificate.pdf
+  follow_up_days: 7

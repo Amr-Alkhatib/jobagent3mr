@@ -1,0 +1,198 @@
+"""Fixed rule filters. No AI here: every decision has a readable reason."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from . import geo
+from . import referral as referral_mod
+from .models import Job
+from .textutil import contains_term
+
+CEFR = {"a1": 1, "a2": 2, "b1": 3, "b2": 4, "c1": 5, "c2": 6, "native": 7, "muttersprache": 7}
+
+REMOTE_PATTERNS = [
+    r"\bremote\b", r"home[\s-]?office", r"\bmobiles arbeiten\b", r"\bortsunabhängig\b",
+    r"work from home", r"\bwfh\b", r"\bvon zu hause\b",
+]
+
+FLUENT_GERMAN_PATTERNS = [
+    r"(fließend|fliessend|verhandlungssicher|sehr gut\w*|exzellent\w*|hervorragend\w*)\w*\s+(\w+\s+){0,2}deutsch",
+    r"deutsch\w*\s+(\w+\s+){0,3}(fließend|fliessend|verhandlungssicher|muttersprach\w*|c1|c2)",
+    r"deutschkenntnisse\s+(\w+\s+){0,2}(auf\s+)?(c1|c2|muttersprach\w*|verhandlungssicher)",
+    r"(sehr gute|exzellente|hervorragende|verhandlungssichere)\s+deutschkenntnisse",
+    r"(fluent|native|business[- ]level|excellent|proficient)\s+(\w+\s+){0,2}german",
+    r"german\s+(\w+\s+){0,2}(fluent|fluency|native|c1|c2)",
+    r"(c1|c2)\s*(level)?\s*(in\s+)?german",
+]
+
+# Some office days, some home office. "Workplace: ..." is written by the career-feed sources.
+HYBRID_PATTERNS = [
+    r"\bhybrid", r"home[\s-]?office", r"\bmobile?s?\s+arbeit", r"\bremote\b", r"work from home",
+    r"\bvon zu hause\b", r"flexible?\s+(work|arbeits)",
+]
+
+# Location words that mean the job is outside Germany
+FOREIGN = (
+    "spain", "spanien", "españa", "austria", "österreich", "switzerland", "schweiz", "france", "frankreich",
+    "netherlands", "niederlande", "poland", "polen", "portugal", "italy", "italien", "czech", "tschechien",
+    "united kingdom", "uk", "ireland", "usa", "united states", "india", "indien", "new york", "madrid",
+    "barcelona", "vienna", "wien", "zurich", "zürich", "london", "paris", "amsterdam", "prague", "prag",
+)
+
+# "bis zu 20 Stunden", "15-20 h/Woche", "20 hours per week", "max. 20 Std."
+_HOURS = re.compile(
+    r"(?:(\d{1,2})\s*(?:-|–|bis|to)\s*)?(\d{1,2})(?:[.,]\d)?\s*"
+    r"(?:std\.?|stunden|h\b|hrs?\b|hours?|wochenstunden)(?:\s*(?:/|pro|per|in der|a|je)\s*(?:woche|week|wo\.?))?",
+    re.I,
+)
+
+
+@dataclass
+class FilterResult:
+    passed: bool
+    reasons: list[str] = field(default_factory=list)   # why it was dropped
+    flags: list[str] = field(default_factory=list)     # kept, but you should know
+    hours: int | None = None
+    is_local: bool = False         # Heilbronn area
+    is_onsite_city: bool = False   # another city you accept for onsite work
+    is_remote: bool = False
+    needs_fluent_german: bool = False
+    is_internship: bool = False
+    distance: str = ""             # e.g. "12 km from Heilbronn"
+    is_hybrid: bool = False        # passed because it is hybrid at a referral company
+    referral: str = ""             # name of the referral company, if the employer is one
+    referral_boost: int = 0
+
+
+def hours_per_week(text: str) -> int | None:
+    """Smallest stated weekly upper bound, ignoring daily-hour and >45h noise."""
+    bounds = []
+    for m in _HOURS.finditer(text or ""):
+        tail = text[m.end(): m.end() + 12].lower()
+        if "tag" in tail or "day" in tail:
+            continue
+        upper = int(m.group(2))
+        if 4 <= upper <= 45:
+            bounds.append(upper)
+    return min(bounds) if bounds else None
+
+
+def needs_fluent_german(text: str) -> bool:
+    low = (text or "").lower()
+    return any(re.search(p, low) for p in FLUENT_GERMAN_PATTERNS)
+
+
+def is_remote(job: Job) -> bool:
+    if job.remote:
+        return True
+    head = f"{job.title} {job.location}".lower()
+    if any(re.search(p, head) for p in REMOTE_PATTERNS):
+        return True
+    # In the body only strong statements count; "partly remote" for an office job does not
+    strong = r"(100\s*%|fully|vollständig|komplett|full|rein)\s*(remote|home[\s-]?office|mobil)"
+    return re.search(strong, job.description.lower()) is not None
+
+
+def is_hybrid(job: Job) -> bool:
+    """Mixed office and home work (or remote). Generous on purpose: used only for referral companies."""
+    body = job.description.lower()
+    if re.search(r"workplace:\s*onsite", body):
+        return False
+    if re.search(r"\bhybrid", f"{job.title} {job.location}".lower()):
+        return True
+    return any(re.search(p, body) for p in HYBRID_PATTERNS)
+
+
+def in_germany(job: Job) -> bool:
+    where = (job.location or job.description[:300]).lower()
+    if any(contains_term(where, w) for w in FOREIGN):
+        return False
+    if "germany" in where or "deutschland" in where:
+        return True
+    return bool(geo.places_in(job.location or ""))
+
+
+def apply_filters(job: Job, rules: dict, profile: dict,
+                  referrals: "referral_mod.Settings | None" = None) -> FilterResult:
+    res = FilterResult(passed=True)
+    ref = referrals.match(job.company) if referrals else None
+    if ref:
+        res.referral = ref.name
+        res.referral_boost = referrals.boost
+        res.flags.append(referral_mod.flag_text(ref))
+    title = job.title.lower()
+    text = job.text.lower()
+
+    # 1. Role type: working student / tutoring (and internships, if you allow them)
+    role_words = rules.get("role_keywords", [])
+    intern_words = rules.get("internship_keywords", []) if rules.get("include_internships", False) else []
+    if any(contains_term(title, k) for k in role_words):
+        pass
+    elif any(contains_term(title, k) for k in intern_words):
+        res.is_internship = True
+        res.flags.append("Internship: often full-time for some months; check that it fits your semester")
+    elif any(contains_term(text[:1500], k) for k in role_words):
+        res.flags.append("Role type mentioned only in the text, not the title")
+    else:
+        res.reasons.append("Not a working-student or tutoring role")
+
+    for word in rules.get("exclude_title_keywords", []):
+        if contains_term(title, word):
+            res.reasons.append(f"Title contains '{word}'")
+
+    # 2. Location: Heilbronn area, an accepted onsite city (with radius), or remote
+    places = [p.lower() for p in rules.get("local_places", ["heilbronn"])]
+    loc = job.location.lower()
+    where = job.location or job.description[:600]
+    home = rules.get("home_city", "Heilbronn")
+    near_home = geo.nearest(where, [home], float(rules.get("home_radius_km", 30)))
+    res.is_local = bool(near_home) or any(contains_term(loc, p) for p in places) or (
+        not loc and any(contains_term(text[:600], p) for p in places)
+    )
+    cities = rules.get("onsite_cities", [])
+    near_city = None if res.is_local else geo.nearest(where, cities, float(rules.get("onsite_radius_km", 25)))
+    res.is_onsite_city = not res.is_local and (bool(near_city) or any(contains_term(loc, c.lower()) for c in cities) or (
+        not loc and any(contains_term(text[:600], c.lower()) for c in cities)))
+    hit = near_home or near_city
+    if hit:
+        res.distance = f"{hit[1]:g} km from {hit[0]}"
+    res.is_remote = is_remote(job)
+    accepted = res.is_local or res.is_onsite_city or (rules.get("allow_remote", True) and res.is_remote)
+    if not accepted and ref and referrals.anywhere_in_germany and in_germany(job) and (
+            res.is_remote or is_hybrid(job)):
+        # Referral companies: remote or hybrid jobs count wherever in Germany they are based
+        accepted = True
+        if not res.is_remote:
+            res.is_hybrid = True
+            res.flags.append(f"Hybrid, based in {job.location or 'another city'}: ask how many office days "
+                             "they expect and whether you can work mostly remotely")
+    if not accepted:
+        if not loc and job.partial:
+            res.flags.append("Location unknown, check the ad")
+        else:
+            res.reasons.append(f"Location '{job.location or 'unknown'}' is not in your accepted cities and not remote")
+
+    # 3. Hours
+    res.hours = hours_per_week(job.description)
+    limit = int(rules.get("max_hours_per_week", 20))
+    if res.hours is not None and res.hours > limit:
+        res.reasons.append(f"About {res.hours} h/week, above your {limit} h limit")
+    elif res.hours is None:
+        res.flags.append("Weekly hours not stated")
+
+    # 4. Fluent German
+    res.needs_fluent_german = needs_fluent_german(job.description)
+    if res.needs_fluent_german:
+        own = CEFR.get(str(profile.get("languages", {}).get("german", "")).lower(), 0)
+        if own < CEFR["c1"]:
+            if rules.get("fluent_german", "flag") == "reject":
+                res.reasons.append("Requires fluent German")
+            else:
+                res.flags.append("Requires fluent German (above your level)")
+
+    if job.partial and not job.description:
+        res.flags.append("Only the alert teaser is available; open the ad for details")
+
+    res.passed = not res.reasons
+    return res
