@@ -124,8 +124,9 @@ right before submitting and one after, so you can see exactly what was sent.
   Canva call that names another design. Afterwards jobagent checks both runs' real tool calls, and
   that the PDF link came from exporting the copy; otherwise nothing is used. No run can delete,
   share, publish, upload or move a design.
-- **The agent's browser is separate** from your normal Chrome/Edge profile (`data/browser-profile`),
-  so it never sees your other logins.
+- **The agent's browser is separate** from your everyday browser profile (`data/browser-profile`,
+  or `data/browser-profile-brave` when it runs on Brave), so it never sees your other logins or the
+  passwords your browser saved. It never reads what is in a password field either.
 - **It sends only in the mode you chose, and records everything it sent.**
   - `assist` (the default): **Open and fill form** refuses to click any button that applies, submits,
     sends or pays, and never ticks a box; email applications become drafts. The page has no Apply
@@ -214,6 +215,25 @@ Code. Canva keeps working, because it is set up as a local MCP server.
 
 Extra wishes go in `--prompt`, e.g. `jobagent cv tailor 3f2a9c1b --prompt "put Emi first"`.
 
+## Your browser (Brave, Edge, ...)
+
+```yaml
+browser:
+  yours: brave      # brave | edge | chrome | firefox | path to the program; empty = system default
+  channel: brave    # the agent's own window: msedge | chrome | chromium | brave
+```
+
+- **`yours`** opens the pages you act on yourself: the app's page, a job you apply to by hand (for
+  example SAP, see [Apply modes](#apply-modes)) and **Open job**. It is your everyday browser, so
+  your sign-ins are there and its password manager fills in the passwords it saved. The agent only
+  hands it the address: it never reads, sees or stores those passwords. If the browser is not found,
+  your default browser opens instead and the terminal says so.
+- **`channel`** is the window the agent fills forms in. With `brave` it runs on your installed Brave,
+  but always with its own profile in `data/browser-profile-brave`, never your everyday Brave profile,
+  so your saved passwords stay out of its reach. The passwords it uses for application portals come
+  only from your OS credential store. (Browsers also refuse to let a program drive your everyday
+  profile.) Not found: Edge on Windows, Chromium elsewhere.
+
 ## Daily use
 
 The easiest way: `jobagent run` (or `jobagent serve` to just open the page). Your digest opens in the
@@ -249,6 +269,7 @@ jobagent cv tailor 3f2a9c1b   # CV tailored to this job (Canva copy + PDF)
 jobagent cv polish            # polish your CV (Canva copy + PDF, or a review when use_canva is false)
 jobagent doctor               # check sign-ins and settings
 jobagent profile gaps         # facts your letters needed that profile.yaml lacks; asks for them in one go
+jobagent sites                # sites where Apply for me hands the job to your own browser; sites retry <site>
 jobagent mark 3f2a9c1b applied      # starts the 7-day follow-up timer
 jobagent followups            # what is due
 jobagent followup 3f2a9c1b    # follow-up email draft (or text to paste)
@@ -304,6 +325,19 @@ page:
    confirmation page marks the job **applied** and starts the follow-up timer. Without a clear
    confirmation the job is marked **not confirmed** (the follow-up timer starts too); check the
    screenshots and run `jobagent mark <id> applied` if it went through.
+
+**Sites that turn the agent away.** Some career sites block any browser a program drives: you
+solve their CAPTCHA and the page still says "access temporarily restricted" (SAP's form on
+SmartRecruiters and ENERCON's career site do this). The agent never tries to get around such a
+block. It stops at once (no Enter to press), closes its window, sends nothing, and hands that job to
+you: the job opens in your own browser (`browser.yours`, e.g. Brave), where you can sign in
+with your account on that site (your SAP careers account already has your details), and the job's
+folder opens next to it with the letter PDF, the letter as text, a copy of your CV and
+`for-the-form.txt` (your details, screening facts and earlier form answers, to copy from). The job is
+marked **opened**; after you submit, press **Mark applied** on its card. The site is remembered
+(`data/manual_sites.json`), so the next Apply for me on it goes straight to your browser, also when
+you reach it by clicking through from a job ad: the agent hands it over before filling anything.
+`jobagent sites` lists these sites and `jobagent sites retry <site>` lets the agent try one again.
 
 Everything it did is kept in `data/applications/<job>/records/`: the time, mode and pages, every
 field label with the value typed, the files uploaded, the letter, every consent text it ticked, and
@@ -432,6 +466,9 @@ Set up alerts like these instead, each with location Heilbronn (or Stuttgart, Ma
   local router was closed. Remove that setting (System settings > Environment variables, or the
   `env` block in the settings file), open a new terminal and try again. Also try without a VPN, and
   allow `claude.exe` in your antivirus or firewall. jobagent's own `.env` is never passed to Claude Code.
+- **"Access temporarily restricted" after the CAPTCHA** (for example on SAP's application form): the
+  site blocks browsers that a program drives. Apply for me stops there and hands the job to your own
+  browser with everything ready (see [Apply modes](#apply-modes)); it does not try to get around the block.
 - **Mail sign-in fails (TUM)**: server `xmail.mwn.de`, port 993, SSL. The username is your TUM ID (like `ab12cde`), not your email address, and the password is your TUM password. Run `jobagent login mail --reset`; it tests the sign-in right away and also tries the `ads\ab12cde` form.
 
 ## License

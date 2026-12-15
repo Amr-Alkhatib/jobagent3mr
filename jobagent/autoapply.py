@@ -23,7 +23,9 @@ me" on a job (or ran `jobagent apply <id> --submit`). In assist mode it refuses 
    confirmation means "submitted", anything else is "not confirmed" for you to check.
 
 It never pays, never touches LinkedIn/Indeed/StepStone/XING, and never sends a letter that still has
-a [TODO] in it. Everything it typed, uploaded and ticked comes back in the Result for the record
+a [TODO] in it. A site that turns the agent's browser away ("access temporarily restricted", often
+right after a captcha) ends the run with status "blocked": the agent never tries to get around such a
+block, and handoff.py gives that application to you instead. Everything it typed, uploaded and ticked comes back in the Result for the record
 (records.py). The page checks it shares with "Open and fill form" come from formcheck.py.
 """
 from __future__ import annotations
@@ -40,8 +42,8 @@ from . import sites as sites_mod
 from .apply import has_placeholders, is_board_link
 # What the page shows (captcha, empty required fields, payment, language, confirmation) and the
 # screenshots are the same checks "Open and fill form" uses; they live in formcheck.py
-from .formcheck import (captcha_visible, field_values, language_unguarded, page_confirms,  # noqa: F401
-                        payment_asked, required_missing, shoot)
+from .formcheck import (blocked_page, captcha_visible, field_values, language_unguarded,  # noqa: F401
+                        page_confirms, payment_asked, required_missing, shoot)
 
 log = logging.getLogger("jobagent.autoapply")
 
@@ -130,7 +132,7 @@ _BUTTONS_JS = deep(r"""
 
 @dataclass
 class Result:
-    status: str = "stopped"          # submitted | unconfirmed | stopped
+    status: str = "stopped"          # submitted | unconfirmed | stopped | blocked (the site turned it away)
     detail: str = ""
     ticked: list[str] = field(default_factory=list)       # every consent text it ticked
     shots: list[Path] = field(default_factory=list)       # every screenshot, in order
@@ -350,11 +352,23 @@ def run(page, context, settings, files: dict, values: dict, folder: Path | None,
         res.detail = why
         return res
 
+    def turned_away(step: int) -> Result | None:
+        """The site blocks the agent's browser: it stops there and never tries to get around it."""
+        words = blocked_page(page)
+        if not words:
+            return None
+        shoot(page, folder, f"step{step}-blocked", res.shots)
+        res.status = "blocked"
+        res.detail = f'The site turned the agent\'s browser away ("{words}"), so nothing was sent.'
+        return res
+
     for step in range(1, max_steps + 1):
         if is_board_link(page.url):
             return skipped("This page is on LinkedIn, Indeed, StepStone or XING: the agent never fills or sends there.")
         if page.url not in res.urls:
             res.urls.append(page.url)
+        if turned_away(step):
+            return res
         lang = language_unguarded(page)
         if lang:
             name = "a language" if lang == "other" else f"'{lang}'"
@@ -382,6 +396,8 @@ def run(page, context, settings, files: dict, values: dict, folder: Path | None,
         if not page.locator("input:visible, textarea:visible, select:visible").count():
             if not wait_for_captcha(page, ask):
                 return skipped("Skipped at the captcha.")
+            if turned_away(step):         # some sites ask for a captcha, then block anyway
+                return res
         pay = payment_asked(page) if page.url not in checked_pay else ""
         if pay:
             if stop_and_ask(page, ask, f"This page is about a payment ({pay[:80]}). The agent never pays or "

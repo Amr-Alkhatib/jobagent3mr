@@ -125,6 +125,35 @@ def required_missing(page) -> list[str]:
     return out
 
 
+# How a site turns an automated browser away. Only read on a page without a form (see blocked_page).
+BLOCKED = re.compile(
+    r"temporar(il)?y\s+(restricted|blocked|unavailable\s+to\s+you)|access\s+(is\s+|has\s+been\s+)?"
+    r"(temporarily\s+)?(restricted|denied|blocked)|you\s+have\s+been\s+blocked|request\s+(was\s+|has\s+been\s+)?blocked|"
+    r"unusual\s+(traffic|activity)|automated\s+(access|requests|queries|traffic|browsing)|too\s+many\s+requests|"
+    r"vorübergehend\s+(eingeschränkt|gesperrt|blockiert)|zugriff\s+(wurde\s+|ist\s+)?(verweigert|gesperrt|"
+    r"eingeschränkt|blockiert)|ungewöhnliche[nr]?\s+(aktivität|datenverkehr|zugriffe)|automatisierte[nr]?\s+"
+    r"(zugriff|zugriffe|anfragen)", re.I)
+
+
+def blocked_page(page) -> str:
+    """The line in which a site turns the agent's browser away ("Access temporarily restricted"), or ''.
+    A page that shows a form is never read as a block, even if its text has such words."""
+    try:
+        if page.locator("input:visible, textarea:visible, select:visible").count() >= 2:
+            return ""
+    except Exception:
+        return ""
+    for frame in _frames(page):
+        try:
+            text = frame.inner_text("body", timeout=2000) or ""
+        except Exception:
+            continue
+        for line in text.splitlines():
+            if BLOCKED.search(line):
+                return " ".join(line.split())[:160]
+    return ""
+
+
 def page_text(page) -> str:
     try:
         return (page.inner_text("body", timeout=3000) or "").lower()
@@ -153,6 +182,10 @@ def page_confirms(page, site=None) -> bool:
 def todo_after_fill(page) -> list[str]:
     """Lines telling you what is left on this page after the agent filled it."""
     out = []
+    blocked = blocked_page(page)
+    if blocked:
+        out.append(f"This site turns the agent's browser away (\"{blocked}\"). The agent does not try to get "
+                   "around that: close this window and apply in your own browser (Apply for me does that for you).")
     if captcha_visible(page):
         out.append("A captcha is showing: tick or solve it yourself.")
     missing = required_missing(page)
