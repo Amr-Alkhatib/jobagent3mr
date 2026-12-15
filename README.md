@@ -1,5 +1,7 @@
 # Job Application Agent
 
+By **[Amr Alkhatib](https://amralkhatib.de)**, Information Engineering student at TUM Heilbronn. More projects at [amralkhatib.de](https://amralkhatib.de).
+
 A personal assistant that finds working-student and tutoring jobs around Heilbronn, in Mannheim, Stuttgart and Karlsruhe, or remote,
 scores them against your CV with fixed rules, drafts tailored applications with Claude, and helps
 you apply. **You choose what it may send** with `applying.mode` in `config.yaml`:
