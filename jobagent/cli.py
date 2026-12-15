@@ -245,6 +245,11 @@ def cmd_followup(s, args):
     store.conn.commit()
 
 
+def cmd_sites(s, args):
+    from .handoff import cmd_sites as run
+    run(s, args)
+
+
 def cmd_profile(s, args):
     from . import gaps
     gaps.profile_gaps(s, _store(s))
@@ -320,6 +325,10 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("doctor", help="Check sign-ins and settings")
     sp = sub.add_parser("profile", help="gaps: list the facts your letters needed that profile.yaml lacks, and fill them in")
     sp.add_argument("action", choices=["gaps"])
+    sp = sub.add_parser("sites", help="Sites that turned the agent's browser away (Apply for me hands those to "
+                                      "you); retry SITE lets the agent try one again")
+    sp.add_argument("action", nargs="?", choices=["retry"])
+    sp.add_argument("site", nargs="?")
     sp = sub.add_parser("canva", help="Prompt for a Canva-designed letter via Claude's Canva connector")
     sp.add_argument("id")
     sp = sub.add_parser("login", help="Sign in once: claude (also connects Canva), canva, mail, adzuna (id and key), jooble")

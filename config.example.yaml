@@ -133,8 +133,14 @@ llm:
   letter_language: auto
 
 browser:
+  # Your own browser: the app's page, jobs you apply to by hand and job ads open here, with your
+  # sign-ins, and its password manager fills in the passwords it saved (the agent never reads them).
+  # brave, edge, chrome, firefox or the path to the program; empty = your system's default browser.
+  yours: ""
   # The agent's own browser window. "msedge" (built into Windows) or "chrome" need no download;
-  # "chromium" needs `playwright install chromium`. Its profile lives in data/browser-profile.
+  # "brave" uses your installed Brave; "chromium" needs `playwright install chromium`. It always
+  # gets its own profile in data/ (browser-profile, or browser-profile-brave), never your everyday
+  # one, so your saved passwords and sign-ins stay out of its reach.
   channel: msedge
 
 apply:

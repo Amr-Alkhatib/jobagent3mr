@@ -180,7 +180,7 @@ def test_stepstone_de_alerts_are_read(monkeypatch):
 def test_only_web_links_are_shown_or_opened(tmp_path, monkeypatch):
     from jobagent.digest import _card
     opened = []
-    monkeypatch.setattr(applying.webbrowser, "open", opened.append)
+    monkeypatch.setattr("webbrowser.open", opened.append)
     for bad in ("javascript:alert(1)//stepstone.de", "file:///C:/Windows/System32/calc.exe", "data:text/html,x"):
         with pytest.raises(ValueError):
             applying.open_link(bad)

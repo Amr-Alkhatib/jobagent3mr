@@ -92,10 +92,10 @@ def html_to_pdf(html: str, out: Path, channel: str = "msedge") -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     html_path = out.with_suffix(".html")
     html_path.write_text(html, encoding="utf-8")
+    from .browsers import agent_launch
     with sync_playwright() as p:
         kwargs = {"headless": True}
-        if channel and channel != "chromium":
-            kwargs["channel"] = channel
+        kwargs.update(agent_launch(channel))
         browser = p.chromium.launch(**kwargs)
         page = browser.new_page()
         page.goto(html_path.resolve().as_uri())

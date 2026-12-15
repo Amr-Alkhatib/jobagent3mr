@@ -15,21 +15,23 @@ import json
 import re
 from pathlib import Path
 
-ASK_JS = r"""
+from .deepdom import deep
+
+ASK_JS = deep(r"""
 () => {
   const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
   const text = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
   const labelOf = el => {
     let t = '';
-    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) t = text(l); }
+    if (el.id) { const l = labelFor(el); if (l) t = text(l); }
     if (!t) { const l = el.closest('label'); if (l) t = text(l); }
-    if (!t && el.getAttribute('aria-labelledby')) t = el.getAttribute('aria-labelledby').split(' ').map(id => text(document.getElementById(id))).join(' ');
+    if (!t && el.getAttribute('aria-labelledby')) t = el.getAttribute('aria-labelledby').split(' ').map(id => text(byId(el, id))).join(' ');
     return (t || el.getAttribute('aria-label') || el.placeholder || el.name || el.id || '').trim().slice(0, 200);
   };
   const out = [];
   const radios = new Set();
   let i = 0;
-  for (const el of document.querySelectorAll('input, select, textarea')) {
+  for (const el of deepAll('input, select, textarea')) {
     const req = el.required || el.getAttribute('aria-required') === 'true';
     if (!req || el.disabled || el.readOnly) continue;
     const type = (el.type || '').toLowerCase();
@@ -38,11 +40,11 @@ ASK_JS = r"""
     if (type === 'radio') {
       if (!el.name || radios.has(el.name)) continue;
       radios.add(el.name);
-      const group = [...document.querySelectorAll(`input[type=radio][name="${CSS.escape(el.name)}"]`)];
+      const group = deepAll(`input[type=radio][name="${CSS.escape(el.name)}"]`);
       if (group.some(r => r.checked)) continue;
       const box = el.closest('fieldset, [role=radiogroup]');
       let q = box ? text(box.querySelector('legend')) || box.getAttribute('aria-label') || '' : '';
-      if (!q && box && box.getAttribute('aria-labelledby')) q = text(document.getElementById(box.getAttribute('aria-labelledby')));
+      if (!q && box && box.getAttribute('aria-labelledby')) q = text(byId(box, box.getAttribute('aria-labelledby')));
       const options = group.map(r => { const idx = 'ask' + (i++); r.setAttribute('data-jobagent-ask', idx); return {idx, label: labelOf(r) || r.value}; });
       out.push({kind: 'radio', question: (q || el.name).slice(0, 200), options});
       continue;
@@ -58,7 +60,7 @@ ASK_JS = r"""
   }
   return out;
 }
-"""
+""")
 
 def _norm(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9äöüß]+", " ", (text or "").lower().replace("*", " ")).split())

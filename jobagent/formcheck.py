@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from . import sites as sites_mod
+from .deepdom import deep
 
 log = logging.getLogger("jobagent.formcheck")
 
@@ -30,18 +31,18 @@ CAPTCHA_SELECTORS = (
     "[data-sitekey]", "#captcha", "[class*='captcha' i]",
 )
 
-_MISSING_JS = r"""
+_MISSING_JS = deep(r"""
 () => {
   const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
   const labelOf = el => {
     let t = '';
-    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) t = l.innerText; }
+    if (el.id) { const l = labelFor(el); if (l) t = l.innerText; }
     if (!t) { const l = el.closest('label'); if (l) t = l.innerText; }
     return (t || el.getAttribute('aria-label') || el.placeholder || el.name || el.id || '').trim().slice(0, 60);
   };
   const out = [];
   const radios = new Set();
-  for (const el of document.querySelectorAll('input, select, textarea')) {
+  for (const el of deepAll('input, select, textarea')) {
     const req = el.required || el.getAttribute('aria-required') === 'true';
     if (!req || el.disabled) continue;
     const type = (el.type || '').toLowerCase();
@@ -51,14 +52,14 @@ _MISSING_JS = r"""
     if (type === 'radio') {
       if (radios.has(el.name)) continue;
       radios.add(el.name);
-      if (!document.querySelector(`input[type=radio][name="${CSS.escape(el.name)}"]:checked`)) out.push(labelOf(el));
+      if (!deepAll(`input[type=radio][name="${CSS.escape(el.name)}"]`).some(r => r.checked)) out.push(labelOf(el));
       continue;
     }
     if (!(el.value || '').trim()) out.push(labelOf(el));
   }
   return out;
 }
-"""
+""")
 
 
 def shoot(page, folder: Path | None, name: str, shots: list[Path] | None = None) -> Path | None:
@@ -109,11 +110,48 @@ def captcha_visible(page) -> bool:
         return False
 
 
+def _frames(page) -> list:
+    return [page.main_frame, *[f for f in page.frames if f != page.main_frame]]
+
+
 def required_missing(page) -> list[str]:
+    """Labels of required fields still empty, in the page and its frames (web components included)."""
+    out: list[str] = []
+    for frame in _frames(page):
+        try:
+            out += [m for m in frame.evaluate(_MISSING_JS) if m is not None]
+        except Exception:
+            continue
+    return out
+
+
+# How a site turns an automated browser away. Only read on a page without a form (see blocked_page).
+BLOCKED = re.compile(
+    r"temporar(il)?y\s+(restricted|blocked|unavailable\s+to\s+you)|access\s+(is\s+|has\s+been\s+)?"
+    r"(temporarily\s+)?(restricted|denied|blocked)|you\s+have\s+been\s+blocked|request\s+(was\s+|has\s+been\s+)?blocked|"
+    r"unusual\s+(traffic|activity)|automated\s+(access|requests|queries|traffic|browsing)|too\s+many\s+requests|"
+    r"vorübergehend\s+(eingeschränkt|gesperrt|blockiert)|zugriff\s+(wurde\s+|ist\s+)?(verweigert|gesperrt|"
+    r"eingeschränkt|blockiert)|ungewöhnliche[nr]?\s+(aktivität|datenverkehr|zugriffe)|automatisierte[nr]?\s+"
+    r"(zugriff|zugriffe|anfragen)", re.I)
+
+
+def blocked_page(page) -> str:
+    """The line in which a site turns the agent's browser away ("Access temporarily restricted"), or ''.
+    A page that shows a form is never read as a block, even if its text has such words."""
     try:
-        return [m for m in page.evaluate(_MISSING_JS) if m is not None]
+        if page.locator("input:visible, textarea:visible, select:visible").count() >= 2:
+            return ""
     except Exception:
-        return []
+        return ""
+    for frame in _frames(page):
+        try:
+            text = frame.inner_text("body", timeout=2000) or ""
+        except Exception:
+            continue
+        for line in text.splitlines():
+            if BLOCKED.search(line):
+                return " ".join(line.split())[:160]
+    return ""
 
 
 def page_text(page) -> str:
@@ -128,13 +166,26 @@ def page_confirms(page, site=None) -> bool:
     url = (page.url or "").lower()
     if site and any(frag in url for frag in site.done_url):
         return True
-    text = page_text(page)
-    return any(t in text for t in sites_mod.DONE_TEXT + (site.done_text if site else ()))
+    words = sites_mod.DONE_TEXT + (site.done_text if site else ())
+    if any(t in page_text(page) for t in words):
+        return True
+    for frame in _frames(page)[1:]:          # some career sites show the form, and its answer, in a frame
+        try:
+            text = (frame.inner_text("body", timeout=2000) or "").lower()
+        except Exception:
+            continue
+        if any(t in text for t in words):
+            return True
+    return False
 
 
 def todo_after_fill(page) -> list[str]:
     """Lines telling you what is left on this page after the agent filled it."""
     out = []
+    blocked = blocked_page(page)
+    if blocked:
+        out.append(f"This site turns the agent's browser away (\"{blocked}\"). The agent does not try to get "
+                   "around that: close this window and apply in your own browser (Apply for me does that for you).")
     if captcha_visible(page):
         out.append("A captcha is showing: tick or solve it yourself.")
     missing = required_missing(page)
@@ -196,26 +247,26 @@ PAYMENT_BUTTON = re.compile(r"\bpay\b|pay\s+now|bezahlen|zahlungspflichtig|koste
 PAYMENT_FIELD = re.compile(r"kreditkarte|credit\s*card|card\s*number|kartennummer|\bcvc\b|\bcvv\b|\biban\b|"
                            r"kontonummer|bankverbindung|payment|zahlungs", re.I)
 
-_PAYMENT_JS = r"""
+_PAYMENT_JS = deep(r"""
 () => {
   const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
   const buttons = [], fields = [];
-  for (const el of document.querySelectorAll('button, input[type=submit], input[type=button], [role=button]')) {
+  for (const el of deepAll('button, input[type=submit], input[type=button], [role=button]')) {
     if (!vis(el)) continue;
     const t = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
     if (t && t.length <= 80) buttons.push(t);
   }
-  for (const el of document.querySelectorAll('input, select, textarea')) {
+  for (const el of deepAll('input, select, textarea')) {
     if (!vis(el)) continue;
     let t = '';
-    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) t = l.innerText; }
+    if (el.id) { const l = labelFor(el); if (l) t = l.innerText; }
     if (!t) { const l = el.closest('label'); if (l) t = l.innerText; }
     t = [t, el.getAttribute('aria-label'), el.placeholder, el.name, el.getAttribute('autocomplete')].filter(Boolean).join(' ');
     if (t) fields.push(t.trim().slice(0, 120));
   }
   return {buttons, fields};
 }
-"""
+""")
 
 
 def payment_asked(page) -> str:
@@ -248,17 +299,17 @@ def file_accepts(accept: str, path: Path) -> bool:
     return False
 
 
-_VALUES_JS = r"""
+_VALUES_JS = deep(r"""
 () => {
   const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
   const labelOf = el => {
     let t = '';
-    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) t = l.innerText; }
+    if (el.id) { const l = labelFor(el); if (l) t = l.innerText; }
     if (!t) { const l = el.closest('label'); if (l) t = l.innerText; }
     return (t || el.getAttribute('aria-label') || el.placeholder || el.name || el.id || '').trim().replace(/\s+/g, ' ').slice(0, 120);
   };
   const out = [];
-  for (const el of document.querySelectorAll('input, select, textarea')) {
+  for (const el of deepAll('input, select, textarea')) {
     const type = (el.type || '').toLowerCase();
     if (['password', 'hidden', 'submit', 'button', 'image', 'reset'].includes(type)) continue;
     if (type === 'file') {
@@ -275,14 +326,14 @@ _VALUES_JS = r"""
   }
   return out;
 }
-"""
+""")
 
 
 def field_values(page) -> list[dict]:
     """Every filled field on the page as {"label", "value"}: what goes out with the submit, whoever
     typed it (the agent or you). Password fields are never read."""
     out = []
-    for frame in [page.main_frame, *[f for f in page.frames if f != page.main_frame]]:
+    for frame in _frames(page):
         try:
             out += frame.evaluate(_VALUES_JS)
         except Exception:

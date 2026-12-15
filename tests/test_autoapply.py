@@ -342,3 +342,99 @@ def test_page_offers_apply_for_me_only_when_switched_on(home):  # noqa: F811
     assert 'data-action="submit"' not in off and ">Apply for me</button>" in on and 'data-action="submit"' in on
     from jobagent.digest import script_text
     assert "confirm(SENDS[action])" in script_text()        # the page asks before anything is sent
+
+
+# A form built from web components, as SmartRecruiters (where SAP's job site sends you) builds it:
+# every real <input>, <textarea>, box and <button> sits in an open shadow root, two levels deep for
+# the text fields, and the button shows its host's text through a <slot>.
+WEB_COMPONENTS = r"""<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+<script>
+class XInput extends HTMLElement {
+  connectedCallback() {
+    const outer = this.attachShadow({mode: 'open'});
+    const inner = document.createElement('x-field');
+    inner.dataset.label = this.dataset.label; inner.dataset.id = this.id;
+    inner.dataset.kind = this.dataset.kind || 'input';
+    outer.appendChild(inner);
+  }
+}
+class XField extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({mode: 'open'});
+    const tag = this.dataset.kind === 'textarea' ? 'textarea' : 'input';
+    root.innerHTML = `<label for="${this.dataset.id}">${this.dataset.label}</label><${tag} id="${this.dataset.id}" required></${tag}>`;
+  }
+}
+class XCheckbox extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({mode: 'open'});
+    root.innerHTML = `<label><input type="checkbox" id="cb" required> ${this.dataset.label}</label>`;
+  }
+}
+class XButton extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({mode: 'open'});
+    root.innerHTML = '<button type="button"><slot></slot></button>';
+    root.querySelector('button').addEventListener('click', () => {
+      const val = (id) => { const host = document.getElementById(id);
+        return host.shadowRoot.querySelector('x-field').shadowRoot.querySelector('input, textarea').value; };
+      const ok = document.querySelector('x-checkbox').shadowRoot.querySelector('input').checked;
+      if (!val('first-name') || !val('email') || !ok) { document.title = 'INVALID'; return; }
+      document.title = 'SENT:' + val('first-name') + ':' + val('start');
+      document.body.innerHTML = '<h1>Application submitted!</h1>';
+    });
+  }
+}
+customElements.define('x-input', XInput); customElements.define('x-field', XField);
+customElements.define('x-checkbox', XCheckbox); customElements.define('x-button', XButton);
+</script>
+<form onsubmit="event.preventDefault()">
+<x-input id="first-name" data-label="First name *"></x-input>
+<x-input id="last-name" data-label="Last name *"></x-input>
+<x-input id="email" data-label="Email *"></x-input>
+<x-input id="start" data-label="Wann können Sie frühestens anfangen? *"></x-input>
+<x-checkbox data-label="I agree to the privacy policy *"></x-checkbox>
+<x-button>Submit</x-button>
+</form></body></html>"""
+
+
+def test_a_form_built_from_web_components_is_filled_ticked_and_sent(pw, tmp_path, home):  # noqa: F811
+    res, page, ctx, asked = _run(pw, tmp_path, home, WEB_COMPONENTS, answers=("1. Januar 2027", "n"))
+    assert res.status == "submitted", res.detail
+    assert page.title() == "SENT:Max:1. Januar 2027"
+    typed = {f["label"]: f["value"] for f in res.fields}
+    assert typed["First name *"] == "Max" and typed["Email *"] == "max@example.com"
+    assert typed["Wann können Sie frühestens anfangen? *"] == "1. Januar 2027"   # asked in the terminal
+    assert asked[0].startswith("Your answer") and res.ticked == ["I agree to the privacy policy *"]
+    ctx.close()
+
+
+def test_the_same_form_inside_a_frame_works_too(pw, tmp_path, home):  # noqa: F811
+    (tmp_path / "inner.html").write_text(WEB_COMPONENTS, encoding="utf-8")
+    outer = "<!DOCTYPE html><html><body><h1>Working Student</h1><iframe src='inner.html' width=800 height=600></iframe></body></html>"
+    res, page, ctx, asked = _run(pw, tmp_path, home, outer, answers=("sofort", "n"), name="outer.html")
+    assert res.status == "submitted", res.detail
+    assert any(f["value"] == "sofort" for f in res.fields) and res.ticked == ["I agree to the privacy policy *"]
+    ctx.close()
+
+
+SUGGEST = """<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><form id=f onsubmit="event.preventDefault();
+  if(document.getElementById('city').dataset.picked!=='1'){document.title='CITY-NOT-PICKED';return;}
+  document.body.innerHTML='<h1>Application submitted!</h1>';">
+<label for=fn>First name *</label><input id=fn required>
+<label for=em>Email *</label><input id=em type=email required>
+<label for=city>City *</label><input id=city role=combobox aria-autocomplete=list required
+  oninput="const l=document.getElementById('list');l.innerHTML='';l.style.display='block';
+    for(const c of ['Heilbronn-Böckingen, Germany','Heilbronn, Germany']){const li=document.createElement('li');
+    li.setAttribute('role','option');li.textContent=c;li.onclick=()=>{const i=document.getElementById('city');
+    i.value=c;i.dataset.picked='1';l.style.display='none';};l.appendChild(li);}">
+<ul id=list role=listbox style="display:none"></ul>
+<button type=submit>Submit</button></form></body></html>"""
+
+
+def test_a_field_that_suggests_as_you_type_gets_a_suggestion_clicked(pw, tmp_path, home):  # noqa: F811
+    values = {"first_name": "Max", "email": "max@example.com", "city": "Heilbronn"}
+    res, page, ctx, asked = _run(pw, tmp_path, home, SUGGEST, values=values)
+    assert res.status == "submitted", (res.detail, page.title())
+    assert {f["label"]: f["value"] for f in res.fields}["City *"] == "Heilbronn, Germany"   # not Böckingen
+    ctx.close()
