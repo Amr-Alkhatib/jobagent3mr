@@ -279,7 +279,7 @@ DESCRIBE_JS = deep(r"""
     out.push({idx, tag: el.tagName.toLowerCase(), type: el.type || '', name: el.name || '', id: el.id || '',
       placeholder: el.placeholder || '', aria: el.getAttribute('aria-label') || '',
       autocomplete: el.getAttribute('autocomplete') || '', label: (label||'').trim().slice(0, 120),
-      value: el.type === 'file' ? '' : (el.value || ''), files: el.type === 'file' ? el.files.length : 0,
+      value: (el.type === 'file' || el.type === 'password') ? '' : (el.value || ''), files: el.type === 'file' ? el.files.length : 0,
       accept: el.type === 'file' ? (el.accept || '') : '', required: el.required,
       combo: el.getAttribute('role') === 'combobox' || ['list', 'both'].includes(el.getAttribute('aria-autocomplete') || '')});
   }
@@ -586,13 +586,14 @@ def handle_auth(page, context, profile: dict, ask=input, auto: bool = False, con
 
 
 def browser_context(playwright, profile_dir: Path, channel: str = "msedge"):
-    """The agent's own browser profile (cookies, logins) inside data/, separate from your normal browser."""
+    """The agent's own browser profile (cookies, logins) inside data/, separate from your normal browser
+    (never your everyday profile, so your saved passwords and sign-ins there stay out of its reach)."""
+    from .browsers import agent_launch
     profile_dir.mkdir(parents=True, exist_ok=True)
     import os
     # Always visible for real use; JOBAGENT_HEADLESS=1 exists only for the automated tests
     kwargs = {"headless": os.environ.get("JOBAGENT_HEADLESS") == "1", "viewport": {"width": 1280, "height": 900}}
-    if channel and channel != "chromium":
-        kwargs["channel"] = channel
+    kwargs.update(agent_launch(channel))
     return playwright.chromium.launch_persistent_context(str(profile_dir), **kwargs)
 
 
@@ -619,7 +620,8 @@ def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bo
     values.update({k: v for k, v in (values_extra or {}).items() if v and "TODO" not in v})
     uploaded: set = set()   # file fields filled in this session: never replaced on the next Enter
     with sync_playwright() as p:
-        context = browser_context(p, settings.data_dir / "browser-profile", channel)
+        from .browsers import agent_profile
+        context = browser_context(p, agent_profile(settings.data_dir, channel), channel)
         page = context.pages[0] if context.pages else context.new_page()
         page.goto(url, wait_until="domcontentloaded")
         page.wait_for_timeout(1500)
@@ -630,17 +632,32 @@ def assist(url: str, settings, files: dict[str, Path], ask=input, wait_first: bo
                 context.close()
                 return None
             page = context.pages[-1] if context.pages else page
+        from .handoff import by_hand
+        site = by_hand(settings.data_dir, page.url)
+        if site:   # you clicked through to a site that turned the agent away before: yours, right away
+            from .autoapply import Result
+            url = page.url
+            context.close()
+            return Result(status="blocked", urls=[url],
+                          detail=f"{site} turned the agent's browser away before, so the agent does not fill forms there.")
         if submit:
             from . import autoapply
             try:
                 result = autoapply.run(page, context, settings, files, values, shots, ask, letter=letter)
-                if result.status != "submitted":
+                if result.status not in ("submitted", "blocked"):   # blocked: handed to you at once, no wait
                     ask(f"{result.detail} The window stays open so you can check it; press [Enter] to close it... ")
             finally:
                 context.close()
             return result
-        from .formcheck import shoot, todo_after_fill
+        from .formcheck import blocked_page, shoot, todo_after_fill
         while True:
+            words = blocked_page(page)
+            if words:   # the site turns the agent's browser away: never worked around; yours by hand, at once
+                from .autoapply import Result
+                url = page.url
+                context.close()
+                return Result(status="blocked", detail=f'The site turned the agent\'s browser away ("{words}").',
+                              urls=[url])
             if is_board_link(page.url):
                 print("That page is on LinkedIn, Indeed, StepStone or XING: the agent never fills forms there. "
                       "Open the company's own career site in that window instead.")

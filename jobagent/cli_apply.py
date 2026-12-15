@@ -186,12 +186,18 @@ def cmd_apply(s, args):
         raise SystemExit("This job has no email address to send to; use Apply for me instead.")
 
     if args.assist or args.submit:
+        from . import handoff
         from .browser import assist
         from .sites import form_url
 
         target, kind = applying.apply_target(r)
         if kind == "company":
             target = form_url(target)
+        site = handoff.by_hand(s.data_dir, target) if kind == "company" else ""
+        if site:   # this site turned the agent's browser away before: yours, in your own browser
+            handoff.hand_off(s, store, r, target, files, letter_pdf,
+                             f"{site} turns the agent's browser away, so the agent does not open it there.")
+            return
         if kind == "search":
             board = host_of(web_url(r.get("url") or "")).removeprefix("www.") or "a job board"
             print(f"This job is only known from {board}, "
@@ -204,6 +210,17 @@ def cmd_apply(s, args):
         shots = s.data_dir / "applications" / r["key"] / "screens"
         result = assist(target, s, files, wait_first=kind != "company",
                         values_extra={"cover_letter_text": text}, shots=shots, submit=args.submit, letter=text)
+        if result is not None and result.status == "blocked":
+            where = result.urls[-1] if result.urls else target
+            known = handoff.by_hand(s.data_dir, where)
+            site = known or handoff.remember(s.data_dir, where, result.detail)
+            if args.submit and not known:
+                _form_record(s, r, mode, result, text, changes)
+            why = result.detail if known else (
+                f"{result.detail} The agent does not try to get around that; from now on it hands {site} "
+                f"applications to you (jobagent sites retry {site} lets it try again).")
+            handoff.hand_off(s, store, r, target if kind == "company" else where, files, letter_pdf, why)
+            return
         if args.submit and result is not None:
             rec = _form_record(s, r, mode, result, text, changes)
             print(f"{result.detail}\nRecord of what was typed, uploaded and ticked: {rec}")
@@ -220,7 +237,7 @@ def cmd_apply(s, args):
         print(f"Screenshots of what was filled: {shots}")
     else:
         try:
-            applying.open_link(r["url"])
+            applying.open_link(r["url"], s.section("browser", "yours", default="") or "")
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
         print(f"Your letter (PDF + text) and screening answers are in {letter_path(s.data_dir, r['key']).parent}")

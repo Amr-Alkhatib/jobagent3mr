@@ -29,7 +29,6 @@ import secrets
 import subprocess
 import sys
 import threading
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import modes
@@ -341,7 +340,8 @@ def serve(settings: Settings, port: int = 0, open_browser: bool = True, draft_ke
     print(f"If it did not open, paste this address: {server.url}")
     print("Press Ctrl+C here to close it.")
     if open_browser:
-        webbrowser.open(server.url)
+        from .browsers import open_in_yours
+        open_in_yours(server.url, settings.section("browser", "yours", default="") or "")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

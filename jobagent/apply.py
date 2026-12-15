@@ -12,7 +12,6 @@ import imaplib
 import re
 import mimetypes
 import time
-import webbrowser
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
@@ -151,11 +150,13 @@ def wants_enrollment(text: str) -> bool:
     return any(w in low for w in ENROLLMENT_WORDS)
 
 
-def open_link(url: str) -> None:
-    """Opens a web page in your normal browser. Only http(s): never a file, program or script link."""
+def open_link(url: str, browser: str = "") -> None:
+    """Opens a web page in your own browser (`browser.yours`, else the default one). Only http(s):
+    never a file, program or script link."""
+    from .browsers import open_in_yours
     if not web_url(url):
         raise ValueError(f"Not a web address, not opening it: {url[:80]!r}")
-    webbrowser.open(url)
+    open_in_yours(url, browser)
 
 
 def follow_up_text(profile: dict, row: dict, language: str) -> tuple[str, str]:
